@@ -1,9 +1,9 @@
 ![alt](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/blob/main/logo.png?raw=true)
 
-🇨🇳 [中文](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/README.md)
-🇺🇸 [English](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/README.en.md)
-🇷🇺 [Русский язык](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics\README.ru.md)
-🇯🇵 [日本語](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics\README.ja.md)
+🇨🇳 [中文](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/blob/main/README.md)
+🇺🇸 [English](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/blob/main/README.en.md)
+🇷🇺 [Русский язык](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/blob/main/README.ru.md)
+🇯🇵 [日本語](https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/blob/main/README.ja.md)
 
 # ギャラクシープロライン、永遠に終わらない！
 
