@@ -1,0 +1,10 @@
+# Rust / Cargo 构建产物（target/ 在任意层级都排除）
+target/
+
+# Horizon SDK 本地缓存：cargo horizon-mod 会按 horizon-mod.toml 里钉死的
+# Horizon commit 自动把它拉到 .horizon/sdk/ 下，所以不入库。
+.horizon/
+
+# 本地实验产物
+*.pdb
+*.tmp

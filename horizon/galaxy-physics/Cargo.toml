@@ -1,0 +1,14 @@
+[package]
+name = "galaxy_physics"
+version = "0.1.0"
+edition = "2024"
+description = "GalaxyProLine 布娃娃物理库的 Horizon 原生模组"
+
+[lib]
+name = "galaxy_physics"
+path = "src/lib.rs"
+
+[dependencies]
+# 钉住的 SDK 的 API crate：任何 `cargo horizon-mod` 子命令都会把它取到 .horizon/sdk/ 下。
+# 模组绝不直接依赖游戏自身的 crate。
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

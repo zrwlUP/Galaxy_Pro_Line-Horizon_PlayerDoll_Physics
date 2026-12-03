@@ -1,0 +1,15 @@
+[package]
+name = "galaxy-ragdoll"
+version = "0.1.0"
+edition = "2024"
+description = "GalaxyProLine 布娃娃物理核心的 Rust 逐文件移植（零外部依赖）"
+
+# 硬要求：零外部依赖。JSON 解析在 ../galaxy-physics/src/physics/json.rs 里手写。
+#
+# 物理源码只有一份，住在 Horizon 模组包内（原生模组的 `.hmod` 只收包内的源码）；
+# 本 crate 通过 `#[path]` 引用同一份，以便独立 `cargo test`。
+[dependencies]
+
+[lib]
+name = "galaxy_ragdoll"
+path = "src/lib.rs"
