@@ -162,23 +162,27 @@ jobs:
       - name: Compare the build with the released file
         working-directory: horizon/galaxy-physics
         run: |
-          $ErrorActionPreference = 'Stop'
-          $built = 'target/horizon-mod/galaxy_physics.hmod'
+          $ErrorActionPreference = 'Continue'
+          '--- where the workspace is'
+          '  GITHUB_WORKSPACE = ' + $env:GITHUB_WORKSPACE
+          '  CARGO_TARGET_DIR = ' + $env:CARGO_TARGET_DIR
+          '  cwd = ' + (Get-Location).Path
+          '--- every .hmod in the workspace'
+          Get-ChildItem $env:GITHUB_WORKSPACE -Recurse -Filter '*.hmod' -ErrorAction SilentlyContinue |
+            ForEach-Object { '  ' + $_.FullName + '  ' + $_.Length + ' bytes  ' + (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() }
           $published = Join-Path $env:GITHUB_WORKSPACE 'release/galaxy_physics.hmod'
-          if (-not (Test-Path $built)) {
-            'The build produced no package at ' + $built
-            exit 1
-          }
           if (-not (Test-Path $published)) {
-            'No released file in this checkout; showing the built hash only.'
-            (Get-FileHash $built -Algorithm SHA256).Hash.ToLower()
+            'No released file at ' + $published + '; showing the built hashes only.'
             exit 0
           }
-          $a = (Get-FileHash $built -Algorithm SHA256).Hash.ToLower()
-          $b = (Get-FileHash $published -Algorithm SHA256).Hash.ToLower()
-          'built     : ' + $a
-          'published : ' + $b
-          if ($a -ne $b) {
+          $publishedHash = (Get-FileHash $published -Algorithm SHA256).Hash.ToLower()
+          '  published = ' + $publishedHash
+          $built = Get-ChildItem $env:GITHUB_WORKSPACE -Recurse -Filter 'galaxy_physics.hmod' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notlike '*\release\*' } | Select-Object -First 1
+          if (-not $built) { 'No built package found.'; exit 1 }
+          $builtHash = (Get-FileHash $built.FullName -Algorithm SHA256).Hash.ToLower()
+          '  built     = ' + $builtHash
+          if ($builtHash -ne $publishedHash) {
             'The build does not reproduce the released file.'
             exit 1
           }
@@ -188,5 +192,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: galaxy_physics-hmod
-          path: horizon/galaxy-physics/target/horizon-mod/galaxy_physics.hmod
+          path: |
+            horizon/galaxy-physics/target/horizon-mod/galaxy_physics.hmod
+            target/horizon-mod/galaxy_physics.hmod
           if-no-files-found: error
