@@ -25,10 +25,12 @@ env:
   RUST_VERSION: 1.99.1
   # The engine source moved to GitLab; GitHub no longer serves it.
   ENGINE_REPO: https://gitlab.com/horizon-rust/horizon.git
-  # Where the SDK comes from: a GitHub release asset of this repository, so the
-  # workflow does not depend on any service being up when it runs. Upload it
-  # once (see SDK_SETUP.md); the workflow verifies its SHA-256 before use.
+  # Where the SDK comes from. Horizon's own release servers for that SDK are
+  # gone (the GitHub release URLs answer 404), so the archive is hosted by us.
+  # Both sources hold the same bytes and the workflow verifies the SHA-256 of
+  # whatever it downloads, so either one works; see SDK_SETUP.md.
   SDK_ASSET_URL: https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/releases/download/sdk-v1/horizon-sdk-f00125f6.tar.gz
+  SDK_ASSET_URL_FALLBACK: https://gitlab.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/-/releases/sdk-v1/downloads/horizon-sdk-f00125f6.tar.gz
   SDK_SHA256: ba246f259a4eaa978d2fa23253fccc9a9840f12d125d53f4196948bc32f6f1b6
 
 jobs:
@@ -67,11 +69,27 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'sdk.tar.gz'
-          Invoke-WebRequest -Uri $env:SDK_ASSET_URL -OutFile $archive
-          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-          'sha256: ' + $hash
-          if ($hash -ne $env:SDK_SHA256) {
-            'The SDK archive does not match the pinned hash.'
+          $expected = $env:SDK_SHA256
+          $ok = $false
+          foreach ($url in @($env:SDK_ASSET_URL, $env:SDK_ASSET_URL_FALLBACK)) {
+            if ([string]::IsNullOrWhiteSpace($url)) { continue }
+            try {
+              "downloading $url"
+              Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+              $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+              'sha256: ' + $hash
+              if ($hash -ne $expected) {
+                'The SDK archive does not match the pinned hash; trying the next source.'
+                continue
+              }
+              $ok = $true
+              break
+            } catch {
+              'could not use that source: ' + $_.Exception.Message
+            }
+          }
+          if (-not $ok) {
+            'No source served the pinned SDK.'
             exit 1
           }
           # The tool reuses a project-local .horizon/sdk when its stamp names
