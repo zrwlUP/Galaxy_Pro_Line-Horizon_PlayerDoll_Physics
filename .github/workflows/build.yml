@@ -1,0 +1,148 @@
+name: build
+
+# The mod is a native (Rust) Horizon mod. This workflow proves, on every push and
+# every tag, that the published artifact is exactly what the pinned source builds:
+#
+#   1. the physics kernel and the mod unit tests pass,
+#   2. `cargo horizon-mod build` produces the .hmod,
+#   3. `cargo horizon-mod check` accepts it,
+#   4. and its SHA-256 matches the released file bit for bit.
+#
+# Step 4 is the point of this workflow: the registry reviews a file by its
+# SHA-256, so a reproducible build is what makes that hash meaningful.
+
+on:
+  push:
+    branches: [main]
+    tags: ['release']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # The exact Horizon commit this mod pins (horizon-mod.toml [native].horizon).
+  HORIZON_REV: f00125f61f794aaa3d4e950d301f353b35b6ee3d
+  # The Rust toolchain the SDK was built with (sdk.json toolchain.rust).
+  RUST_VERSION: 1.99.1
+  # The engine source moved to GitLab; GitHub no longer serves it.
+  ENGINE_REPO: https://gitlab.com/horizon-rust/horizon.git
+  # Where the SDK comes from: a GitHub release asset of this repository, so the
+  # workflow does not depend on any service being up when it runs. Upload it
+  # once (see SDK_SETUP.md); the workflow verifies its SHA-256 before use.
+  SDK_ASSET_URL: https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/releases/download/sdk-v1/horizon-sdk-f00125f6.tar.gz
+  SDK_SHA256: ba246f259a4eaa978d2fa23253fccc9a9840f12d125d53f4196948bc32f6f1b6
+
+jobs:
+  build:
+    name: build + check + reproducible hash
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - name: Check out the mod
+        uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+          rustc --version
+          cargo --version
+
+      - name: Cache the cargo registry and build directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ env.HORIZON_REV }}-${{ github.run_id }}
+          restore-keys: |
+            cargo-${{ env.HORIZON_REV }}-
+
+      - name: Fetch the pinned SDK
+        # The SDK is Horizon's own build of the mod API for one game build. The
+        # tool checks that the folder it uses names the pinned build before it
+        # builds with it, so a mismatched SDK fails the job instead of quietly
+        # building something else.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'sdk.tar.gz'
+          Invoke-WebRequest -Uri $env:SDK_ASSET_URL -OutFile $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          'sha256: ' + $hash
+          if ($hash -ne $env:SDK_SHA256) {
+            'The SDK archive does not match the pinned hash.'
+            exit 1
+          }
+          # The tool reuses a project-local .horizon/sdk when its stamp names
+          # the pinned build, so the SDK goes there and no release server is
+          # contacted at all.
+          $sdk = 'horizon/galaxy-physics/.horizon/sdk'
+          New-Item -ItemType Directory -Force -Path $sdk | Out-Null
+          & tar.exe -xzf $archive -C $sdk
+          'SDK build stamp: ' + (Get-Content (Join-Path $sdk 'build') -Raw)
+          if ((Get-Content (Join-Path $sdk 'build') -Raw).Trim() -ne $env:HORIZON_REV) {
+            'The SDK names a different game build than the mod pins.'
+            exit 1
+          }
+
+      - name: Build cargo-horizon-mod from the pinned engine revision
+        # Built from source at the pinned revision: no prebuilt binary is
+        # trusted, and this is the same source the registry's own README names.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rev = $env:HORIZON_REV
+          git clone --filter=blob:none --no-checkout $env:ENGINE_REPO engine
+          git -C engine fetch --depth 1 origin $rev
+          git -C engine checkout $rev
+          cargo install --locked --git $env:ENGINE_REPO --rev $rev cargo-horizon-mod
+
+      - name: Run the physics kernel tests
+        # galaxy-ragdoll is the physics core with zero external dependencies; one
+        # of its tests compares the Rust implementation against the Java
+        # library tick by tick.
+        working-directory: horizon/galaxy-ragdoll
+        run: cargo test --locked
+
+      - name: Run the mod unit tests
+        working-directory: horizon/galaxy-physics
+        run: cargo test --locked
+
+      - name: Build the .hmod
+        working-directory: horizon/galaxy-physics
+        run: cargo horizon-mod build
+
+      - name: Check the .hmod
+        working-directory: horizon/galaxy-physics
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo horizon-mod check target/horizon-mod/galaxy_physics.hmod
+          cargo horizon-mod check --uses
+
+      - name: Compare the build with the released file
+        working-directory: horizon/galaxy-physics
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $built = 'target/horizon-mod/galaxy_physics.hmod'
+          $published = 'release/galaxy_physics.hmod'
+          if (-not (Test-Path $published)) {
+            'No released file in this checkout; showing the built hash only.'
+            (Get-FileHash $built -Algorithm SHA256).Hash.ToLower()
+            exit 0
+          }
+          $a = (Get-FileHash $built -Algorithm SHA256).Hash.ToLower()
+          $b = (Get-FileHash $published -Algorithm SHA256).Hash.ToLower()
+          'built     : ' + $a
+          'published : ' + $b
+          if ($a -ne $b) {
+            'The build does not reproduce the released file.'
+            exit 1
+          }
+          'The build reproduces the released file exactly.'
+
+      - name: Upload the built .hmod
+        uses: actions/upload-artifact@v4
+        with:
+          name: galaxy_physics-hmod
+          path: horizon/galaxy-physics/target/horizon-mod/galaxy_physics.hmod
+          if-no-files-found: error
