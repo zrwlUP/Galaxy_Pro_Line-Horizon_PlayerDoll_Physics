@@ -45,10 +45,13 @@ jobs:
 
       - name: Install the pinned Rust toolchain
         run: |
-          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          # wasm32-unknown-unknown is needed: `check --uses` runs `cargo check`
+          # for the host and for wasm32.
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --target wasm32-unknown-unknown
           rustup default ${{ env.RUST_VERSION }}
           rustc --version
           cargo --version
+          rustup target list --installed
 
       - name: Cache the cargo registry and build directory
         uses: actions/cache@v4
