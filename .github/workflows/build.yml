@@ -29,8 +29,8 @@ env:
   # gone (the GitHub release URLs answer 404), so the archive is hosted by us.
   # Both sources hold the same bytes and the workflow verifies the SHA-256 of
   # whatever it downloads, so either one works; see SDK_SETUP.md.
-  SDK_ASSET_URL: https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/releases/download/sdk-v1/horizon-sdk-f00125f6.tar.gz
-  SDK_ASSET_URL_FALLBACK: https://gitlab.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/-/releases/sdk-v1/downloads/horizon-sdk-f00125f6.tar.gz
+  SDK_ASSET_URL: https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/releases/download/sdk-v1/sdk-f00125f6.tar.gz
+  SDK_ASSET_URL_FALLBACK: https://github.com/zrwlUP/Galaxy_Pro_Line-Horizon_PlayerDoll_Physics/releases/download/sdk-v1/horizon-sdk-f00125f6.tar.gz
   SDK_SHA256: ba246f259a4eaa978d2fa23253fccc9a9840f12d125d53f4196948bc32f6f1b6
 
 jobs:
