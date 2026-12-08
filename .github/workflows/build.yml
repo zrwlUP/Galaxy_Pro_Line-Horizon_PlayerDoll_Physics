@@ -133,16 +133,39 @@ jobs:
       - name: Check the .hmod
         working-directory: horizon/galaxy-physics
         run: |
-          $ErrorActionPreference = 'Stop'
-          cargo horizon-mod check target/horizon-mod/galaxy_physics.hmod
-          cargo horizon-mod check --uses
+          $ErrorActionPreference = 'Continue'
+          $built = 'target/horizon-mod/galaxy_physics.hmod'
+          '--- the tool'
+          cargo horizon-mod --help 2>&1 | Select-Object -First 1
+          '--- the package'
+          if (-not (Test-Path $built)) {
+            'The build produced no package at ' + $built
+            Get-ChildItem . -Recurse -Filter '*.hmod' -ErrorAction SilentlyContinue |
+              ForEach-Object { '  found: ' + $_.FullName }
+            exit 1
+          }
+          Get-Item $built | ForEach-Object { '  ' + $_.FullName + '  ' + $_.Length + ' bytes' }
+          '--- cargo horizon-mod check'
+          cargo horizon-mod check $built 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -ne 0) { 'check failed with exit code ' + $LASTEXITCODE; exit 1 }
+
+      - name: Check the API surface the mod uses
+        working-directory: horizon/galaxy-physics
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo horizon-mod check --uses 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -ne 0) { 'check --uses failed with exit code ' + $LASTEXITCODE; exit 1 }
 
       - name: Compare the build with the released file
         working-directory: horizon/galaxy-physics
         run: |
           $ErrorActionPreference = 'Stop'
           $built = 'target/horizon-mod/galaxy_physics.hmod'
-          $published = 'release/galaxy_physics.hmod'
+          $published = Join-Path $env:GITHUB_WORKSPACE 'release/galaxy_physics.hmod'
+          if (-not (Test-Path $built)) {
+            'The build produced no package at ' + $built
+            exit 1
+          }
           if (-not (Test-Path $published)) {
             'No released file in this checkout; showing the built hash only.'
             (Get-FileHash $built -Algorithm SHA256).Hash.ToLower()
