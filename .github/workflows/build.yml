@@ -40,6 +40,9 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
     steps:
+      - name: Keep LF line endings on Windows checkout
+        run: git config --global core.autocrlf false
+
       - name: Check out the mod
         uses: actions/checkout@v4
 
