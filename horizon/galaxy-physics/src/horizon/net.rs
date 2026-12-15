@@ -136,6 +136,14 @@ pub fn encode(message: &Message) -> Vec<u8> {
                             }
                             None => out.extend_from_slice(&0u32.to_be_bytes()),
                         }
+                        // 装备资产（只有盔甲有；可能是空）。
+                        match &item.asset {
+                            Some(asset) => {
+                                out.push(1);
+                                write_string(&mut out, asset);
+                            }
+                            None => out.push(0),
+                        }
                     }
                     None => out.push(0),
                 }
@@ -219,7 +227,16 @@ pub fn decode(bytes: &[u8]) -> Option<Message> {
                         Some(after_nbt_len[..nbt_len].to_vec())
                     };
                     rest = &after_nbt_len[nbt_len..];
-                    items.push(Some(Item::with_nbt(id, count, nbt)));
+                    // 装备资产（只有盔甲有；没有就是 0）。
+                    let asset = if *rest.first()? == 0 {
+                        rest = &rest[1..];
+                        None
+                    } else {
+                        let (asset, next) = read_string(&rest[1..])?;
+                        rest = next;
+                        Some(asset)
+                    };
+                    items.push(Some(Item::with_asset(id, count, nbt, asset)));
                 }
             }
             let mut items = items.into_iter();

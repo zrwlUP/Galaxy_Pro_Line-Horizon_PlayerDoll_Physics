@@ -282,14 +282,21 @@ fn draw_armor(
             continue;
         };
 
-        // 模组盔甲 / 鞘翅：原版没有对应材质 ⇒ 走物品模型。
+        // **染色过的盔甲** → 走物品模型。
         //
-        // `armor_asset` 认不出的就是它（模组加的盔甲、鞘翅……）。
-        // 用 `draw.item` 画：游戏自己的物品模型解析，资源包与模组模型都认。
-        if equipment::armor_asset(&item.id).is_none() {
-            let Some(stack) = armor_set
-                .as_ref()
-                .and_then(|set| set.pieces[index].clone())
+        // 为什么不用"装备贴图 + tint"：`model_part` 的贴图是**乘以** tint 的
+        // （SDK 文档："its faces textured from `sprite` … times the 0xRRGGBB `tint`"），
+        // 所以只有当贴图本身是**灰白**时，乘染色色才对。Horizon 的皮革装备贴图
+        // 到底是不是灰白，模组这边无从断言——猜错就是"染色显示成怪颜色"。
+        //
+        // 走物品模型就没有这个疑问：游戏自己的物品渲染读 `minecraft:dyed_color`
+        // 上色，染出来**必然**和背包里看到的一致。
+        let dyed = armor_set
+            .as_ref()
+            .and_then(|set| set.colors[index])
+            .is_some();
+        if dyed {
+            let Some(stack) = armor_set.as_ref().and_then(|set| set.pieces[index].clone())
             else {
                 // 解不出真物品就不画：宁可没有，也不要画成别的东西。
                 continue;
@@ -298,15 +305,20 @@ fn draw_armor(
             continue;
         }
 
-        // 原版盔甲：装备资产贴图 + 染色 tint。
-        let Some(sprite) = equipment::armor_sprite(&item.id, slot) else {
+        // 未染色的盔甲：用**装备资产**画。
+        //
+        // 资产 id 是这件盔甲真正的身份：原版是 `minecraft:diamond`，
+        // 模组是 `mythicupgrades:ametrine` 这样的（写在物品定义的
+        // `minecraft:equippable` 组件里，服务端读出来发给我们）。
+        //
+        // ⇒ 模组盔甲**能画对形状**，而且用的是它自己的装备贴图，
+        // 资源包改那张贴图就生效。
+        let Some(asset) = item.asset.as_deref() else {
             continue;
         };
-        let tint = armor_set
-            .as_ref()
-            .and_then(|set| set.colors[index])
-            .map(color_tint)
-            .unwrap_or(TINT_WHITE);
+        let Some(sprite) = equipment::armor_sprite(asset, slot) else {
+            continue;
+        };
         for (node, part_names) in armor_parts(slot) {
             let Some(body) = frame.bodies.get(*node) else {
                 continue;
@@ -314,28 +326,34 @@ fn draw_armor(
             let Some(segment) = segments.iter().find(|segment| segment.node == *node) else {
                 continue;
             };
-            for part_name in *part_names {
+            for part_name in part_names.iter() {
                 let Some(part) = model.get_child(part_name) else {
                     continue;
                 };
-                draw_segment_tinted(draw, segment, body, origin, part, &sprite, tint);
+                draw_segment_tinted(draw, segment, body, origin, part, &sprite, TINT_WHITE);
             }
         }
     }
 }
 
-/// 把 `0xRRGGBB` 的颜色变成 `model_part` 要的 tint。
-///
-/// `model_part` 的 tint 是 `0xRRGGBB`（见 [`TINT_WHITE`]）；`0xRRGGBB` 的
-/// alpha 位是 0，贴图的 alpha 通道不管它。
-fn color_tint(color: u32) -> u32 {
-    color & 0x00FF_FFFF
-}
-
 /// 画一件模组盔甲：用它自己的物品模型，贴在它该在的部位上。
 ///
 /// 物品模型是"盔甲的平面图标"，形状与原版盔甲不同——但模组盔甲本来就没有
-/// 原版的形状可言，而这样它**至少能显示出来**，并且尊重资源包。
+/// 原版的形状可言，而这样它**至少能显示出来**，并且尊重资源包
+/// （游戏自己的物品模型解析会读资源包）。
+///
+/// ⚠️ **这是当前 SDK 下的妥协**，也是值得给上游提的一个 issue：
+///
+/// 原版画玩家盔甲用的是「盔甲模型 + 物品的材质与染色」，形状是盔甲的形状。
+/// 而模组这边只有两条路：
+///
+/// * `model_part` + sprite 名 ⇒ 只能画**贴图**，画不出模组自己的模型，
+///   也拿不到物品的染色（贴图是乘 tint 的；皮革装备贴图是不是灰白，
+///   模组这边无从断言，猜错就是"染色显示成怪颜色"）；
+/// * `draw.item` ⇒ 物品模型，染色与资源包都对，但形状是物品图标。
+///
+/// 一个「用物品的模型渲染盔甲层」的接口（让模组把真物品交给盔甲层去画）
+/// 才能两者兼得。见 `ISSUE_DRAFT.md`。
 fn draw_armor_item(
     draw: &mut dyn BlockEntityDrawContext,
     frame: &state::EntityFrame,

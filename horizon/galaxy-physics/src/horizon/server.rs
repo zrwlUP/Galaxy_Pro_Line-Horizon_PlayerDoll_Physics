@@ -31,7 +31,7 @@ use super::collision::{
     fluid_material_of, material_of, CollisionSnapshot, HorizonCollisionWorld, PlacedCollider,
     PlacedFluid,
 };
-use super::equipment::{Equipment, Item};
+use super::equipment::{self, Equipment, Item};
 use super::net::{self, Message};
 use super::player_model::ROOT;
 use super::renderer;
@@ -323,14 +323,17 @@ pub fn equipment_of(host: &mut dyn ServerHost, entity: u32) -> Equipment {
         (EquipmentSlot::Feet, &mut out.feet),
     ] {
         if let Some(stack) = living.equipment(host, slot) {
-            *target = Some(item_of(host, &stack));
+            // 装备资产：原版从物品 id 推，模组从 `minecraft:equippable` 的
+            // `asset_id` 读（见 [`equipment_asset_of`]）。
+            let asset = equipment_asset_of(host, &stack);
+            *target = Some(item_of(host, &stack, asset));
         }
     }
     if let Some(stack) = living.hand_item(host, Hand::Main) {
-        out.hand = Some(item_of(host, &stack));
+        out.hand = Some(item_of(host, &stack, None));
     }
     if let Some(stack) = living.hand_item(host, Hand::Off) {
-        out.off_hand = Some(item_of(host, &stack));
+        out.off_hand = Some(item_of(host, &stack, None));
     }
     out
 }
@@ -340,13 +343,48 @@ pub fn equipment_of(host: &mut dyn ServerHost, entity: u32) -> Equipment {
 /// NBT 是 `ItemStack` 的网络格式：里面有 `id` / `count` / `components`，
 /// 染色、附魔、模组物品的数据全在 `components` 里。客户端用它还原真正的
 /// 物品——光看物品 id 分不出染色的皮革盔甲和没染的，也认不出模组物品与鞘翅。
-fn item_of(host: &mut dyn ServerHost, stack: &ItemStack) -> Item {
+fn item_of(host: &mut dyn ServerHost, stack: &ItemStack, asset: Option<String>) -> Item {
     let id = stack.item().id(host).to_owned();
     let count = stack.count();
     let nbt = stack
         .to_nbt(host)
         .and_then(|compound| mod_api::Tag::Compound(compound).to_network_bytes().ok());
-    Item::with_nbt(id, count, nbt)
+    Item::with_asset(id, count, nbt, asset)
+}
+
+/// 一件盔甲的**装备资产**（equipment asset）。
+///
+/// 模组盔甲的身份不在物品 id 上：`mythicupgrades:ametrine_helmet` 是一顶头盔，
+/// 但它的资产是 `mythicupgrades:ametrine`（一套盔甲共用一个资产）——写在物品定义
+/// 的 `minecraft:equippable` 组件的 `asset_id` 里。
+///
+/// 服务端读出来（`item_default_component` 读的是物品的**默认**组件，
+/// `equippable` 就是默认组件，不在 stack 的补丁里），随消息发给客户端，
+/// 客户端才能用正确的装备贴图画它——形状、染色、资源包全对。
+fn equipment_asset_of(host: &mut dyn ServerHost, stack: &ItemStack) -> Option<String> {
+    let item = stack.item();
+    // 原版盔甲：从物品 id 就能推出来（`minecraft:diamond_chestplate` → `minecraft:diamond`）。
+    let id = item.id(host);
+    if let Some(asset) = equipment::armor_asset(&id) {
+        return Some(asset);
+    }
+    // 模组盔甲：读 `minecraft:equippable` 的 `asset_id`。
+    let equippable = host.item_default_component(item, "minecraft:equippable")?;
+    let Tag::Compound(fields) = equippable else {
+        return None;
+    };
+    let asset = fields
+        .iter()
+        .find(|(name, _)| name.to_string_lossy() == "asset_id")
+        .and_then(|(_, value)| match value {
+            Tag::String(text) => Some(text.to_string_lossy().to_string()),
+            _ => None,
+        })?;
+    if asset.is_empty() {
+        None
+    } else {
+        Some(asset)
+    }
 }
 
 /// 生成一具布娃娃，并把它广播出去。

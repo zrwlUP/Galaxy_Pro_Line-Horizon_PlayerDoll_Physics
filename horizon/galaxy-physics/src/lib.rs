@@ -364,11 +364,10 @@ impl Hooks for Mod {
                         let mod_api::Tag::Compound(compound) = root else {
                             continue;
                         };
-                        let Some(stack) = mod_api::ItemStack::from_nbt(host, &compound) else {
-                            continue;
-                        };
-                        colors[index] = horizon::equipment::dyed_color(nbt);
-                        pieces[index] = Some(stack);
+                        if let Some(stack) = mod_api::ItemStack::from_nbt(host, &compound) {
+                            colors[index] = horizon::equipment::dyed_color(nbt);
+                            pieces[index] = Some(stack);
+                        }
                     }
                     horizon::state::note_armor(&id, horizon::state::ArmorSet { pieces, colors });
                 }

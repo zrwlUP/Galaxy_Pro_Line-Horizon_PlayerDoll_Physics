@@ -29,6 +29,52 @@
 //! * **模组盔甲 / 鞘翅** → 走 `draw.item`（游戏自己的物品模型解析），
 //!   资源包与物品模型都认，模组自己的盔甲也能显示。
 
+/// 一件盔甲的**装备资产**（equipment asset）。
+///
+/// Horizon 把盔甲贴图做成了装备资产：原版是 `entity/equipment/humanoid/<材质>`，
+/// 模组则是自己的命名空间（模组的 `assets/<mod>/equipment/<资产>.json` 里写着
+/// `"texture": "<mod>:<资产>"`）。
+///
+/// **这是模组盔甲真正的身份。** 物品 id 推不出来——`mythicupgrades:ametrine_helmet`
+/// 是"头盔"，但它的资产是 `mythicupgrades:ametrine`（一套盔甲共用一个资产）。
+/// 它写在物品定义的 `minecraft:equippable` 组件的 `asset_id` 里，由服务端读出来。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EquipmentAsset {
+    /// 资产 id（`minecraft:diamond` 或 `mythicupgrades:ametrine`）。
+    pub asset_id: String,
+    /// 装备层（`humanoid` 或 `humanoid_leggings`）。
+    pub layer: String,
+}
+
+/// 原版盔甲的资产 id（`minecraft:diamond` 这样的）。
+///
+/// 只认 `minecraft:` 命名空间下形如 `<材质>_<部位>` 的 id——模组物品常常拿原版物品
+/// 当模板（`mythicupgrades:ametrine_helmet` 的模板是 `minecraft:diamond_helmet`），
+/// 按 id 猜会把模组盔甲画成原版盔甲。
+pub fn vanilla_asset(item_id: &str) -> Option<&str> {
+    let path = item_id.strip_prefix("minecraft:")?;
+    let material = path
+        .strip_suffix("_helmet")
+        .or_else(|| path.strip_suffix("_chestplate"))
+        .or_else(|| path.strip_suffix("_leggings"))
+        .or_else(|| path.strip_suffix("_boots"))?;
+    // 原版就这几种材质；别的（模组加的）不猜，宁可不画。
+    match material {
+        "leather" | "chainmail" | "iron" | "gold" | "diamond" | "netherite" | "turtle" => {
+            Some(material)
+        }
+        _ => None,
+    }
+}
+
+/// 从盔甲的物品 id 推出它的装备资产（**只对原版盔甲**）。
+///
+/// `minecraft:diamond_chestplate` → `minecraft:diamond`；模组盔甲返回 `None`
+/// ——它们得靠 `minecraft:equippable` 的 `asset_id`（见 [`EquipmentAsset`]）。
+pub fn armor_asset(item_id: &str) -> Option<String> {
+    vanilla_asset(item_id).map(|material| format!("minecraft:{material}"))
+}
+
 use mod_api::{Compound, Tag};
 
 /// 一件物品：物品 id（`minecraft:diamond_chestplate`）、数量与可选的 NBT。
@@ -44,6 +90,12 @@ pub struct Item {
     pub count: u32,
     /// `ItemStack` 的 NBT 字节（网络格式）。
     pub nbt: Option<Vec<u8>>,
+    /// 盔甲的装备资产（`minecraft:diamond` 或 `mythicupgrades:ametrine`）。
+    ///
+    /// 只有盔甲有：它决定用哪张装备贴图。模组盔甲的资产 id 藏在物品定义的
+    /// `minecraft:equippable` 组件里，客户端自己读不到（那是别的模组的数据），
+    /// 所以由服务端读出来一起发。
+    pub asset: Option<String>,
 }
 
 impl Item {
@@ -52,12 +104,33 @@ impl Item {
             id,
             count,
             nbt: None,
+            asset: None,
         }
     }
 
     /// 带 NBT 的物品。
     pub fn with_nbt(id: String, count: u32, nbt: Option<Vec<u8>>) -> Item {
-        Item { id, count, nbt }
+        Item {
+            id,
+            count,
+            nbt,
+            asset: None,
+        }
+    }
+
+    /// 带 NBT 与装备资产的物品。
+    pub fn with_asset(
+        id: String,
+        count: u32,
+        nbt: Option<Vec<u8>>,
+        asset: Option<String>,
+    ) -> Item {
+        Item {
+            id,
+            count,
+            nbt,
+            asset,
+        }
     }
 }
 
@@ -142,42 +215,34 @@ impl ArmorSlot {
     }
 }
 
-/// 从盔甲的物品 id 推出它的装备资产名。
-///
-/// `minecraft:diamond_chestplate` → `diamond`；不是盔甲（或者认不出的）返回 `None`。
-pub fn armor_asset(item_id: &str) -> Option<&str> {
-    let path = item_id.strip_prefix("minecraft:").unwrap_or(item_id);
-    let material = path
-        .strip_suffix("_helmet")
-        .or_else(|| path.strip_suffix("_chestplate"))
-        .or_else(|| path.strip_suffix("_leggings"))
-        .or_else(|| path.strip_suffix("_boots"))?;
-    // 原版就这几种材质；别的（模组加的）不猜，宁可不画。
-    match material {
-        "leather" | "chainmail" | "iron" | "gold" | "diamond" | "netherite" | "turtle" => {
-            Some(material)
-        }
-        _ => None,
-    }
-}
-
 /// 盔甲贴图在实体图集里的 sprite 名。
 ///
-/// `minecraft:diamond_chestplate` → `entity/equipment/humanoid/diamond`；
-/// 护腿 → `entity/equipment/humanoid_leggings/diamond`。
-pub fn armor_sprite(item_id: &str, slot: ArmorSlot) -> Option<String> {
-    let asset = armor_asset(item_id)?;
+/// * **原版**：`minecraft:diamond` → `entity/equipment/humanoid/diamond`；
+///   护腿 → `entity/equipment/humanoid_leggings/diamond`。
+/// * **模组**：资产自己的名字就是 sprite 名（模组的装备模型里写着
+///   `"texture": "mythicupgrades:ametrine"`）。
+pub fn armor_sprite(asset_id: &str, slot: ArmorSlot) -> Option<String> {
     let layer = if slot.leggings() {
         "humanoid_leggings"
     } else {
         "humanoid"
     };
-    Some(format!("entity/equipment/{layer}/{asset}"))
+    if let Some(material) = asset_id.strip_prefix("minecraft:") {
+        return Some(format!("entity/equipment/{layer}/{material}"));
+    }
+    // 模组的装备资产：sprite 名就是 `<命名空间>:<名字>`。
+    let (namespace, name) = asset_id.split_once(':')?;
+    if namespace.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(asset_id.to_owned())
 }
 
-/// 这件物品是不是盔甲。
+/// 这件物品是不是原版盔甲。
+///
+/// 模组盔甲**不算**：它的装备资产要从 `minecraft:equippable` 读，不是从 id 推。
 pub fn is_armor(item_id: &str) -> bool {
-    armor_asset(item_id).is_some()
+    vanilla_asset(item_id).is_some()
 }
 
 /// 在 NBT 的 compound 里按名字找一个值。
@@ -236,31 +301,55 @@ mod tests {
 
     #[test]
     fn the_asset_comes_from_the_item_id() {
-        assert_eq!(armor_asset("minecraft:diamond_chestplate"), Some("diamond"));
-        assert_eq!(armor_asset("minecraft:leather_helmet"), Some("leather"));
-        assert_eq!(armor_asset("minecraft:netherite_boots"), Some("netherite"));
+        // 原版：物品 id 就是 `<材质>_<部位>`。
+        assert_eq!(
+            armor_asset("minecraft:diamond_chestplate").as_deref(),
+            Some("minecraft:diamond")
+        );
+        assert_eq!(
+            armor_asset("minecraft:leather_helmet").as_deref(),
+            Some("minecraft:leather")
+        );
+        assert_eq!(
+            armor_asset("minecraft:netherite_boots").as_deref(),
+            Some("minecraft:netherite")
+        );
         // 不是盔甲。
         assert_eq!(armor_asset("minecraft:diamond_sword"), None);
         assert_eq!(armor_asset("minecraft:stone"), None);
         // 认不出的材质不猜。
         assert_eq!(armor_asset("minecraft:ruby_chestplate"), None);
+        // 模组物品：**不从 id 推**（它的资产在 `minecraft:equippable` 里）。
+        assert_eq!(armor_asset("mythicupgrades:ametrine_helmet"), None);
     }
 
     #[test]
     fn the_sprite_is_the_equipment_asset_path() {
         assert_eq!(
-            armor_sprite("minecraft:diamond_chestplate", ArmorSlot::Chest).as_deref(),
+            armor_sprite("minecraft:diamond", ArmorSlot::Chest).as_deref(),
             Some("entity/equipment/humanoid/diamond")
         );
         assert_eq!(
-            armor_sprite("minecraft:diamond_leggings", ArmorSlot::Legs).as_deref(),
+            armor_sprite("minecraft:diamond", ArmorSlot::Legs).as_deref(),
             Some("entity/equipment/humanoid_leggings/diamond")
         );
         assert_eq!(
-            armor_sprite("minecraft:leather_helmet", ArmorSlot::Head).as_deref(),
+            armor_sprite("minecraft:leather", ArmorSlot::Head).as_deref(),
             Some("entity/equipment/humanoid/leather")
         );
-        assert_eq!(armor_sprite("minecraft:apple", ArmorSlot::Head), None);
+        // 模组盔甲：sprite 名就是它的资产 id
+        // （模组的 `assets/<mod>/equipment/<资产>.json` 里写着
+        //  `"texture": "<mod>:<资产>"`）。
+        assert_eq!(
+            armor_sprite("mythicupgrades:ametrine", ArmorSlot::Head).as_deref(),
+            Some("mythicupgrades:ametrine")
+        );
+        assert_eq!(
+            armor_sprite("mythicupgrades:ametrine", ArmorSlot::Legs).as_deref(),
+            Some("mythicupgrades:ametrine")
+        );
+        // 没有命名空间的资产不画。
+        assert_eq!(armor_sprite("nonsense", ArmorSlot::Head), None);
     }
 
     /// 造一份 `ItemStack` 的 NBT（网络格式），带或不带染色组件。
@@ -311,5 +400,87 @@ mod tests {
             dyed_color(with_nbt.nbt.as_deref().unwrap()),
             Some(0x0000_FF00)
         );
+    }
+
+    /// **模组的物品不会被当成原版盔甲。**
+    ///
+    /// 这些 id 是真实存在的模组物品（从 Horizon 注册表里下载模组后从包里读出来的）：
+    ///
+    /// * `artifacts:bunny_hoppers`（模板 `minecraft:stick`）
+    /// * `vastadventures:gem_ballast`（模板 `minecraft:diamond`）
+    /// * `vastadventures:faded_cloth`（模板 `minecraft:amethyst_shard`）
+    ///
+    /// ⚠️ 关键在于**模板**：模组物品拿原版物品当模板，所以它**长得像**那个原版物品。
+    /// 旧实现按**物品 id** 反推材质，于是
+    /// `minecraft:xxx_chestplate` 这样的模组物品会被认成原版的 `xxx` 盔甲
+    /// ——用户看到的"模组盔甲被换成同等的原版盔甲"就是这个机制。
+    ///
+    /// 现在按命名空间判断：只有 `minecraft:` 下的才是原版盔甲；
+    /// 模组盔甲靠 `minecraft:equippable` 的 `asset_id` 认（见
+    /// [`crate::horizon::server::equipment_asset_of`]）。
+    #[test]
+    fn a_mods_own_item_is_never_taken_for_vanilla_armour() {
+        for id in [
+            "artifacts:bunny_hoppers",
+            "artifacts:feral_claws",
+            "vastadventures:gem_ballast",
+            "vastadventures:faded_cloth",
+        ] {
+            assert_eq!(armor_asset(id), None, "{id} 不是原版盔甲");
+            assert!(!is_armor(id), "{id} 不是原版盔甲");
+        }
+        // 原版盔甲仍然认得。
+        assert_eq!(
+            armor_asset("minecraft:diamond_chestplate").as_deref(),
+            Some("minecraft:diamond")
+        );
+        // 别的命名空间里长得像原版盔甲的 id，也不认。
+        assert_eq!(armor_asset("othermod:diamond_chestplate"), None);
+    }
+
+    /// **模组的盔甲有自己的装备资产。**
+    ///
+    /// 真实的例子（从 Horizon 注册表里下载 `mythicupgrades` 后从包里读出来的）：
+    /// 物品 `mythicupgrades:ametrine_helmet` 的定义里写着
+    ///
+    /// ```json
+    /// "minecraft:equippable": { "asset_id": "mythicupgrades:ametrine", "slot": "head" }
+    /// ```
+    ///
+    /// 而它的装备模型 `assets/mythicupgrades/equipment/ametrine.json` 里写着
+    /// `"texture": "mythicupgrades:ametrine"` ⇒ sprite 名就是资产 id 本身。
+    ///
+    /// ⇒ 模组盔甲**能画对形状**，用的是它自己的装备贴图（资源包改那张贴图就生效）。
+    #[test]
+    fn a_mods_armour_uses_its_own_equipment_asset() {
+        let asset = "mythicupgrades:ametrine";
+        // 资产 id 是模组自己的命名空间 ⇒ sprite 就是它自己。
+        assert_eq!(
+            armor_sprite(asset, ArmorSlot::Head).as_deref(),
+            Some("mythicupgrades:ametrine")
+        );
+        // 一套盔甲的四个部件共用一个资产（所以不能从物品 id 推）。
+        assert_ne!(
+            armor_asset("mythicupgrades:ametrine_helmet"),
+            Some(asset.to_owned())
+        );
+        // 但只要资产 id 到了，四个部位都能画。
+        for slot in [
+            ArmorSlot::Head,
+            ArmorSlot::Chest,
+            ArmorSlot::Legs,
+            ArmorSlot::Feet,
+        ] {
+            assert!(armor_sprite(asset, slot).is_some());
+        }
+    }
+
+    /// 鞘翅不是 `<材质>_<部位>`，所以旧实现认不出它、不画它。
+    ///
+    /// 它是**原版物品**，应该走物品模型那一路（会显示出来）。
+    #[test]
+    fn an_elytra_is_not_vanilla_armour_but_is_a_real_item() {
+        assert_eq!(armor_asset("minecraft:elytra"), None);
+        assert!(!is_armor("minecraft:elytra"));
     }
 }
