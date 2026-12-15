@@ -1,6 +1,6 @@
 [package]
 name = "galaxy_physics"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "GalaxyProLine 布娃娃物理库的 Horizon 原生模组"
 
