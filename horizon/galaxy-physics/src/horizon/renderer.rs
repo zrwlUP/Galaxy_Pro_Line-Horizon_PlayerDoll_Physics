@@ -203,6 +203,21 @@ fn draw_segment(
     part: &ModelPart,
     sprite: &str,
 ) -> bool {
+    draw_segment_tinted(draw, segment, body, origin, part, sprite, TINT_WHITE)
+}
+
+/// 画一段，带 tint：染色的皮革盔甲要靠 tint 上色。
+///
+/// 返回皮肤贴图有没有画出来（sprite 不在图集里就是没有）。
+fn draw_segment_tinted(
+    draw: &mut dyn BlockEntityDrawContext,
+    segment: &Segment,
+    body: &crate::physics::state::BodyTransform,
+    origin: [f64; 3],
+    part: &ModelPart,
+    sprite: &str,
+    tint: u32,
+) -> bool {
     draw.push();
     // 1. 位移到该段相对渲染原点的位置（= 相对锚点实体的位置）。
     let offset = [
@@ -223,13 +238,21 @@ fn draw_segment(
         -(segment.center[2] as f32),
     ]);
     // 5. 画。皮肤还没下好时退回原版默认皮肤——**绝不因为拿不到皮肤就不画**。
-    let ok = draw.model_part(part, sprite, TINT_WHITE)
-        || draw.model_part(part, FALLBACK_SKIN, TINT_WHITE);
+    //    盔甲没有默认皮肤可退：贴图不在图集里就是没有。
+    let ok = draw.model_part(part, sprite, tint)
+        || (tint == TINT_WHITE && draw.model_part(part, FALLBACK_SKIN, tint));
     draw.pop();
     ok
 }
 
 /// 画死者身上的盔甲。
+///
+/// **双轨**（用户定的取向）：
+///
+/// * **原版盔甲** → 仍走装备资产贴图（`model_part` + `humanoid/<材质>`），
+///   形状和原版一模一样；染色的颜色从物品的 NBT 里取，做 tint。
+/// * **模组盔甲 / 鞘翅** → 走 `draw.item`（游戏自己的物品模型解析），
+///   资源包、模组自己的模型都认。
 ///
 /// 各槽位画哪些部件照搬主模组 `RagdollArmorRenderer.partsFor`：
 /// 头盔画头（连同帽子那层），胸甲画躯干与两条手臂，护腿画躯干与两条腿，
@@ -241,21 +264,49 @@ fn draw_armor(
     origin: [f64; 3],
     armor: &[(ArmorSlot, ModelPart)],
 ) {
-    for (slot, item) in [
+    // 解好的盔甲（收包时解好的真物品）。没有就只按物品 id 画原版盔甲。
+    let armor_set = state::armor_of(&frame.id);
+    for (index, (slot, item)) in [
         (ArmorSlot::Head, &frame.equipment.head),
         (ArmorSlot::Chest, &frame.equipment.chest),
         (ArmorSlot::Legs, &frame.equipment.legs),
         (ArmorSlot::Feet, &frame.equipment.feet),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let Some(item) = item else {
-            continue;
-        };
-        let Some(sprite) = equipment::armor_sprite(&item.id, slot) else {
             continue;
         };
         let Some((_, model)) = armor.iter().find(|(candidate, _)| *candidate == slot) else {
             continue;
         };
+
+        // 模组盔甲 / 鞘翅：原版没有对应材质 ⇒ 走物品模型。
+        //
+        // `armor_asset` 认不出的就是它（模组加的盔甲、鞘翅……）。
+        // 用 `draw.item` 画：游戏自己的物品模型解析，资源包与模组模型都认。
+        if equipment::armor_asset(&item.id).is_none() {
+            let Some(stack) = armor_set
+                .as_ref()
+                .and_then(|set| set.pieces[index].clone())
+            else {
+                // 解不出真物品就不画：宁可没有，也不要画成别的东西。
+                continue;
+            };
+            draw_armor_item(draw, frame, origin, model, slot, &stack);
+            continue;
+        }
+
+        // 原版盔甲：装备资产贴图 + 染色 tint。
+        let Some(sprite) = equipment::armor_sprite(&item.id, slot) else {
+            continue;
+        };
+        let tint = armor_set
+            .as_ref()
+            .and_then(|set| set.colors[index])
+            .map(color_tint)
+            .unwrap_or(TINT_WHITE);
         for (node, part_names) in armor_parts(slot) {
             let Some(body) = frame.bodies.get(*node) else {
                 continue;
@@ -267,8 +318,66 @@ fn draw_armor(
                 let Some(part) = model.get_child(part_name) else {
                     continue;
                 };
-                draw_segment(draw, segment, body, origin, part, &sprite);
+                draw_segment_tinted(draw, segment, body, origin, part, &sprite, tint);
             }
+        }
+    }
+}
+
+/// 把 `0xRRGGBB` 的颜色变成 `model_part` 要的 tint。
+///
+/// `model_part` 的 tint 是 `0xRRGGBB`（见 [`TINT_WHITE`]）；`0xRRGGBB` 的
+/// alpha 位是 0，贴图的 alpha 通道不管它。
+fn color_tint(color: u32) -> u32 {
+    color & 0x00FF_FFFF
+}
+
+/// 画一件模组盔甲：用它自己的物品模型，贴在它该在的部位上。
+///
+/// 物品模型是"盔甲的平面图标"，形状与原版盔甲不同——但模组盔甲本来就没有
+/// 原版的形状可言，而这样它**至少能显示出来**，并且尊重资源包。
+fn draw_armor_item(
+    draw: &mut dyn BlockEntityDrawContext,
+    frame: &state::EntityFrame,
+    origin: [f64; 3],
+    model: &ModelPart,
+    slot: ArmorSlot,
+    stack: &ItemStack,
+) {
+    // 物品模型画在"该部位的中心"：与盔甲贴图同一套变换，再往里收一点。
+    for (node, part_names) in armor_parts(slot) {
+        let Some(body) = frame.bodies.get(*node) else {
+            continue;
+        };
+        for part_name in part_names.iter() {
+            let Some(part) = model.get_child(part_name) else {
+                continue;
+            };
+            draw.push();
+            let offset = [
+                (body.position.x - origin[0]) as f32,
+                (body.position.y - origin[1]) as f32,
+                (body.position.z - origin[2]) as f32,
+            ];
+            draw.translate(offset);
+            apply_orientation(draw, body.orientation);
+            draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
+            draw.scale([-1.0, -1.0, 1.0]);
+            // 物品模型画在部件的枢轴上（与原版手持物同一套：手臂枢轴 → 物品）。
+            draw.translate([part.x / 16.0, part.y / 16.0, part.z / 16.0]);
+            if part.z_rot != 0.0 {
+                draw.rotate_about([0.0, 0.0, 1.0], part.z_rot.to_degrees(), [0.0; 3]);
+            }
+            if part.y_rot != 0.0 {
+                draw.rotate_about([0.0, 1.0, 0.0], part.y_rot.to_degrees(), [0.0; 3]);
+            }
+            if part.x_rot != 0.0 {
+                draw.rotate_about([1.0, 0.0, 0.0], part.x_rot.to_degrees(), [0.0; 3]);
+            }
+            // 盔甲物品是"穿在身上"的：原版用 `Fixed`（平贴）显示，
+            // 再往身体方向收一点，免得浮在外面。
+            draw.item(stack, ItemDisplayContext::Fixed, None, 0);
+            draw.pop();
         }
     }
 }
@@ -325,10 +434,13 @@ fn draw_hand_items(
             ItemDisplayContext::ThirdPersonLeftHand,
         ),
     ] {
-        let Some((key, count)) = state::hand_item_of(&frame.id, hand) else {
-            continue;
-        };
-        let Some(stack) = ItemStack::new(key, count) else {
+        // 真物品优先（带组件：染色、名字、模组物品的数据）。
+        // 解不出来就退回「物品键 + 数量」——至少画得出是什么东西。
+        let stack = state::hand_stack_of(&frame.id, hand).or_else(|| {
+            let (key, count) = state::hand_item_of(&frame.id, hand)?;
+            ItemStack::new(key, count)
+        });
+        let Some(stack) = stack else {
             continue;
         };
         let Some(body) = frame.bodies.get(node) else {

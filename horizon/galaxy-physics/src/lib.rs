@@ -86,6 +86,32 @@ impl Hooks for Mod {
             .registrar("1")
             .optional()
             .play_to_server(PayloadId(grab::CHANNEL.to_owned()), Arc::new(grab::Handler));
+
+        // ③ 锚点实体的属性集：把 `minecraft:scale` 钉到最小。
+        //
+        // 为什么必须声明：属性集是**每个实体类型一份**的，模组的实体类型要自己
+        // 声明（从模板继承也行，但覆盖一个属性就得声明它）。
+        // `set_attribute_base` 在"属性不在该类型的属性集里"时**失败**——而失败
+        // 时它只是返回 `false`，不报错。以前这里没检查返回值，于是
+        // `minecraft:scale` 压根没设上，客户端的锚点副本仍是村民大小的盒子
+        // （`entity_size` 钩子只对服务端自己的 mob 生效，管不到客户端副本）。
+        //
+        // `minecraft:scale` 是**可同步**属性，服务端设了客户端也会收到，
+        // 而 `dimensions_for_pose` 的文档明说碰撞盒"minecraft:scale included"
+        // ⇒ 客户端的盒子跟着缩到 0.0625 倍（≈ 3.7 cm × 12 cm），实际上就是 0。
+        if let Err(error) = registrar.declare_entity_attributes(
+            "ragdoll",
+            "minecraft:villager",
+            vec![(
+                horizon::server::ANCHOR_SCALE_ATTRIBUTE.to_owned(),
+                horizon::server::ANCHOR_SCALE,
+            )],
+        ) {
+            eprintln!(
+                "[galaxy_physics] 锚点的 minecraft:scale 属性声明失败：{error:?}；\
+                 客户端会保留村民大小的碰撞箱。"
+            );
+        }
     }
 
     /// 注册命令：`/galaxyproline ragdoll ...`。
@@ -317,6 +343,35 @@ impl Hooks for Mod {
                     horizon::state::note_skin(&id, &location);
                 }
                 horizon::state::note_equipment(&id, &equipment);
+                // 盔甲：在这里用 host 把 NBT 还原成**真正的物品**。
+                // 渲染线程拿不到 host，所以必须收包时解好。
+                //
+                // 解不出来的槽位存 `None`：那件盔甲不画，而不是画成别的东西。
+                {
+                    use horizon::state::ArmorPiece;
+                    let mut pieces: [Option<mod_api::ItemStack>; 4] = [None, None, None, None];
+                    let mut colors: [Option<u32>; 4] = [None, None, None, None];
+                    for (index, item) in ArmorPiece::of(&equipment).into_iter().enumerate() {
+                        let Some(item) = item else {
+                            continue;
+                        };
+                        let Some(nbt) = item.nbt.as_deref() else {
+                            continue;
+                        };
+                        let Ok((root, _)) = mod_api::Tag::from_network_bytes(nbt, None) else {
+                            continue;
+                        };
+                        let mod_api::Tag::Compound(compound) = root else {
+                            continue;
+                        };
+                        let Some(stack) = mod_api::ItemStack::from_nbt(host, &compound) else {
+                            continue;
+                        };
+                        colors[index] = horizon::equipment::dyed_color(nbt);
+                        pieces[index] = Some(stack);
+                    }
+                    horizon::state::note_armor(&id, horizon::state::ArmorSet { pieces, colors });
+                }
                 // 两只手的东西的物品键在这里解：渲染线程拿不到 host。
                 for (hand, item) in [
                     (mod_api::Hand::Main, &equipment.hand),
@@ -330,6 +385,19 @@ impl Hooks for Mod {
                     };
                     if let Some(key) = host.item_key(&identifier) {
                         horizon::state::note_hand_item(&id, hand, key, item.count);
+                    }
+                    // 真物品（带组件）：手持物也要认染色、名字与模组物品的数据。
+                    let Some(nbt) = item.nbt.as_deref() else {
+                        continue;
+                    };
+                    let Ok((root, _)) = mod_api::Tag::from_network_bytes(nbt, None) else {
+                        continue;
+                    };
+                    let mod_api::Tag::Compound(compound) = root else {
+                        continue;
+                    };
+                    if let Some(stack) = mod_api::ItemStack::from_nbt(host, &compound) {
+                        horizon::state::note_hand_stack(&id, hand, stack);
                     }
                 }
             }

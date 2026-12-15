@@ -13,9 +13,21 @@ use crate::physics::math::{Mat3, Quat, Vec3};
 /// 2. 姿态修正一律走角冲量 ⇒ Δω = I⁻¹L，姿态由角速度积分得到；
 /// 3. 有效质量用真实惯性张量，关节两侧质量不等时不会互相甩飞。
 ///
+/// ⚠️ **纪律 1 有一处有意的例外**：位置误差**超过** [`MAX_PROJECTION`] 时，
+/// 硬投影会把超出的部分直接拉回去（见 [`BallSocketJoint::project_positions`]）。
+/// 理由与代价写在那个方法与 [`MAX_PROJECTION`] 的注释里。
+///
 /// 对应 Java `dev.galaxyproline.physics.joint.BallSocketJoint`。
 /// Java 里 parent / child 是刚体引用；Rust 里改成身体索引（`usize`），
 /// 求解时通过 `split_at_mut` 同时拿到两个刚体的可变借用。
+
+/// 硬约束的阈值（格）：位置误差超过它就硬投影。
+///
+/// 取值依据：玩家模型的手臂约 0.75 格长、躯干到肩约 0.5 格。误差在
+/// 0.5 格以内看不出来（手臂的胶囊本来就比模型块粗），超过就明显"断开了"。
+/// 取 0.5：既切掉了肉眼可见的散架，又不影响正常的柔软摆动。
+pub const MAX_PROJECTION: f64 = 0.5;
+
 pub struct BallSocketJoint {
     id: String,
     /// 父刚体在 `PhysicsWorld.bodies` 中的索引。
@@ -38,6 +50,23 @@ pub struct BallSocketJoint {
 
     anchor_bias: Vec3,
     angular_damping: f64,
+    /// 位置误差超过这个值（格）就**硬投影**（直接把位置拉回去）。
+    ///
+    /// ⚠️ 这是**偏离 Java 原版**的一处，理由与代价：
+    ///
+    /// Java 的关节是**纯软约束**：位置误差只以"速度目标"（Baumgarte）的形式进入
+    /// 求解，而且回拉速度被 `max_bias_velocity` 钳住。于是当布娃娃被方块压住
+    /// （或被别的肢体顶住）时，误差会一直攒着：手可以离身体很远，然后被**慢慢**
+    /// 拽回来——用户看到的正是"散架 + 慢慢复原"。
+    ///
+    /// 硬投影把误差直接消掉，肢体**绝不允许散开**。代价：
+    ///
+    /// * 违反了本文件开头写的纪律 1（"位置误差只以速度目标的形式进入求解"）——
+    ///   这是**有意的**偏离，用户明确要求"肢体绝不允许散开"。
+    /// * 极端情况下会有轻微抖动：被方块压住时，每 tick 都会被拉回一点。
+    ///
+    /// 只在误差**超过阈值**时才投影，所以正常的柔软摆动不受影响。
+    max_projection: f64,
 }
 
 impl BallSocketJoint {
@@ -107,6 +136,7 @@ impl BallSocketJoint {
             max_bias_velocity,
             anchor_bias: Vec3::ZERO,
             angular_damping: 0.96,
+            max_projection: MAX_PROJECTION,
         })
     }
 
@@ -129,6 +159,7 @@ impl BallSocketJoint {
             max_bias_velocity: self.max_bias_velocity,
             anchor_bias: self.anchor_bias,
             angular_damping: self.angular_damping,
+            max_projection: self.max_projection,
         }
     }
 
@@ -227,6 +258,50 @@ impl BallSocketJoint {
         self.solve_anchor(bodies);
         self.solve_swing(bodies, dt);
         self.solve_twist(bodies, dt);
+    }
+
+    /// **硬约束**：位置误差超过阈值就把位置直接拉回去。
+    ///
+    /// 在**姿态积分之后**调用（`PhysicsWorld::step` 里那一步）——误差正是在那里
+    /// 产生的。软约束（Baumgarte）只给一个"速度目标"，回拉速度还被
+    /// `max_bias_velocity` 钳着，所以被压住时误差会攒着：手离身体很远，
+    /// 然后被慢慢拽回来。
+    ///
+    /// 这里按**质量**分配修正量：父与子各自往锚点靠，质量大的少动一点。
+    /// 动的是位置，不动速度——速度下一 tick 由接触与关节重新解算。
+    ///
+    /// 返回这次拉回的距离（格）；没超阈值就是 0。
+    pub fn project_positions(&self, bodies: &mut [RigidBody]) -> f64 {
+        let parent = &bodies[self.parent];
+        let child = &bodies[self.child];
+        let world_parent = parent.world_point(self.parent_anchor);
+        let world_child = child.world_point(self.child_anchor);
+        let error = world_child.sub(world_parent);
+        let length = error.length();
+        if length <= self.max_projection {
+            return 0.0;
+        }
+        // 只把"多出来的"那部分拉回去：超出阈值的那一段。
+        let excess = length - self.max_projection;
+        let direction = error.scale(1.0 / length);
+        // 质量分配：轻的多动。（质量的倒数参与分配，和冲量求解一个口径。）
+        let parent_share = child.inverse_mass() / (parent.inverse_mass() + child.inverse_mass());
+        let child_share = 1.0 - parent_share;
+        let parent_body = &mut bodies[self.parent];
+        parent_body.set_position(parent_body.position().sub(direction.scale(excess * parent_share)));
+        let child_body = &mut bodies[self.child];
+        child_body.set_position(child_body.position().add(direction.scale(excess * child_share)));
+        excess
+    }
+
+    /// 硬约束的阈值（格）。
+    pub fn max_projection(&self) -> f64 {
+        self.max_projection
+    }
+
+    /// 改硬约束的阈值（格）。`0` 表示关掉硬约束。
+    pub fn set_max_projection(&mut self, value: f64) {
+        self.max_projection = value.max(0.0);
     }
 
     fn damp_relative_rotation(&mut self, bodies: &mut [RigidBody]) {

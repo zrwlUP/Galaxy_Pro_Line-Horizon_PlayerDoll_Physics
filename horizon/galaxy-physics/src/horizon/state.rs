@@ -261,6 +261,98 @@ pub fn hand_item_of(id: &str, hand: mod_api::Hand) -> Option<(mod_api::ItemKey, 
         .and_then(|map| map.get(id).and_then(|hands| hands[index]))
 }
 
+/// 手里物品的**真物品**缓存：布娃娃 id → 两只手的真物品。
+///
+/// 和盔甲一样：渲染线程拿不到 host，所以 `ItemStack` 必须在收到包时就用
+/// `ItemStack::from_nbt` 解好。手持物也要带组件——否则染色、名字、
+/// 模组物品的数据全丢，资源包对模组物品也不生效。
+static HAND_STACKS: LazyLock<Mutex<HashMap<String, [Option<mod_api::ItemStack>; 2]>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记下某只手的真物品（收包时解好）。
+pub fn note_hand_stack(id: &str, hand: mod_api::Hand, stack: mod_api::ItemStack) {
+    let index = hand_index(hand);
+    if let Ok(mut map) = HAND_STACKS.lock() {
+        map.entry(id.to_owned())
+            .or_insert([None, None])[index] = Some(stack);
+    }
+}
+
+/// 某只手的真物品。
+pub fn hand_stack_of(id: &str, hand: mod_api::Hand) -> Option<mod_api::ItemStack> {
+    let index = hand_index(hand);
+    HAND_STACKS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).and_then(|hands| hands[index].clone()))
+}
+
+/// 盔甲的槽位。
+///
+/// 与 [`super::equipment::ArmorSlot`] 一一对应，但这里存的是**渲染时要用的
+/// 真正物品**（`ItemStack`），不是物品 id。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmorPiece {
+    /// 头盔。
+    Head,
+    /// 胸甲。
+    Chest,
+    /// 护腿。
+    Legs,
+    /// 靴子。
+    Feet,
+}
+
+impl ArmorPiece {
+    /// 这个槽位对应 `Equipment` 里的哪一件。
+    pub fn of(equipment: &Equipment) -> [Option<&super::equipment::Item>; 4] {
+        [
+            equipment.head.as_ref(),
+            equipment.chest.as_ref(),
+            equipment.legs.as_ref(),
+            equipment.feet.as_ref(),
+        ]
+    }
+}
+
+/// 一具布娃娃身上解好的盔甲（收包时解好，渲染时用）。
+///
+/// 渲染线程**拿不到 host**，所以 `ItemStack` 必须在收到包时就用
+/// `ItemStack::from_nbt` 解好存起来。存的是真物品 ⇒ 染色、模组物品、
+/// 资源包全都认。
+#[derive(Clone)]
+pub struct ArmorSet {
+    /// 四个槽位各自的物品（空槽位是 `None`）。
+    pub pieces: [Option<mod_api::ItemStack>; 4],
+    /// 四个槽位各自的染色颜色（`0xRRGGBB`；没染色或解不出是 `None`）。
+    pub colors: [Option<u32>; 4],
+}
+
+/// 盔甲的缓存：布娃娃 id → 解好的盔甲。
+static ARMORS: LazyLock<Mutex<HashMap<String, ArmorSet>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记下这具布娃娃的盔甲（收包时用 host 解好）。
+///
+/// 解不出来的槽位存 `None`：那件盔甲就**不画**，而不是画成别的东西。
+pub fn note_armor(id: &str, armor: ArmorSet) {
+    if let Ok(mut map) = ARMORS.lock() {
+        map.insert(id.to_owned(), armor);
+    }
+}
+
+/// 这具布娃娃的盔甲。
+pub fn armor_of(id: &str) -> Option<ArmorSet> {
+    ARMORS.lock().ok().and_then(|map| map.get(id).cloned())
+}
+
+/// 清掉这具布娃娃的盔甲缓存。
+pub fn forget_armor(id: &str) {
+    if let Ok(mut map) = ARMORS.lock() {
+        map.remove(id);
+    }
+}
+
 /// 哪只手：主手 0、副手 1。
 fn hand_index(hand: mod_api::Hand) -> usize {
     match hand {
@@ -511,6 +603,12 @@ pub fn remove(id: &str) {
     if let Ok(mut map) = HANDS.lock() {
         map.remove(id);
     }
+    if let Ok(mut map) = HAND_STACKS.lock() {
+        map.remove(id);
+    }
+    if let Ok(mut map) = ARMORS.lock() {
+        map.remove(id);
+    }
     if let Ok(mut map) = ANCHOR_OF.lock() {
         if let Some(entity) = map.remove(id) {
             if let Ok(mut map) = ANCHORS.lock() {
@@ -541,6 +639,12 @@ pub fn clear() {
         map.clear();
     }
     if let Ok(mut map) = HANDS.lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = HAND_STACKS.lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = ARMORS.lock() {
         map.clear();
     }
     if let Ok(mut map) = ANCHORS.lock() {

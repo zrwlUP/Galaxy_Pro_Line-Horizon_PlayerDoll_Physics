@@ -14,7 +14,9 @@
 //! ```text
 //! 1 = 生成   [id 长度 u16 BE][id 的 UTF-8 字节][锚点实体 id u32 BE]
 //!            [锚点原点 x/y/z 各 f64 BE][细手臂 u8][皮肤]
-//!            [头盔][胸甲][护腿][靴子][主手]
+//!            [头盔][胸甲][护腿][靴子][主手][副手]
+//!            每件：[有 u8][id 长度 u16 BE][id 的 UTF-8 字节][数量 u32 BE]
+//!                  [NBT 长度 u32 BE][NBT 的字节]
 //! 2 = 快照   [锚点实体 id u32 BE][细手臂 u8][物理库 RagdollSnapshotCodec 的字节]
 //! 3 = 移除   [id 长度 u16 BE][id 的 UTF-8 字节]
 //! ```
@@ -29,6 +31,11 @@
 //!
 //! 盔甲与手持物只跟在"生成"消息里（每帧都带太费带宽）；后进服的玩家由服务端
 //! 补发一次"生成"消息，所以也能拿到。
+//!
+//! 每件装备还带一份 `ItemStack` 的 NBT（`id` / `count` / `components` 全在里面）：
+//! 光有物品 id 分不出染色的皮革盔甲和没染的，也认不出模组物品与鞘翅。
+//! 客户端用 `ItemStack::from_nbt` 把它还原成**真正的物品**，渲染才谈得上
+//! 染色、模组盔甲与资源包。
 
 use crate::physics::net::RagdollSnapshotCodec;
 use crate::physics::state::RagdollSnapshot;
@@ -121,6 +128,14 @@ pub fn encode(message: &Message) -> Vec<u8> {
                         out.push(1);
                         write_string(&mut out, &item.id);
                         out.extend_from_slice(&item.count.to_be_bytes());
+                        // `ItemStack` 的 NBT（可能是空）。
+                        match &item.nbt {
+                            Some(nbt) => {
+                                out.extend_from_slice(&(nbt.len() as u32).to_be_bytes());
+                                out.extend_from_slice(nbt);
+                            }
+                            None => out.extend_from_slice(&0u32.to_be_bytes()),
+                        }
                     }
                     None => out.push(0),
                 }
@@ -186,8 +201,25 @@ pub fn decode(bytes: &[u8]) -> Option<Message> {
                         return None;
                     }
                     let count = u32::from_be_bytes([next[0], next[1], next[2], next[3]]);
-                    rest = &next[4..];
-                    items.push(Some(Item::new(id, count)));
+                    let after_count = &next[4..];
+                    // NBT：长度 u32 BE + 字节。长度为 0 就是没有。
+                    if after_count.len() < 4 {
+                        return None;
+                    }
+                    let nbt_len =
+                        u32::from_be_bytes([after_count[0], after_count[1], after_count[2], after_count[3]])
+                            as usize;
+                    let after_nbt_len = &after_count[4..];
+                    if after_nbt_len.len() < nbt_len {
+                        return None;
+                    }
+                    let nbt = if nbt_len == 0 {
+                        None
+                    } else {
+                        Some(after_nbt_len[..nbt_len].to_vec())
+                    };
+                    rest = &after_nbt_len[nbt_len..];
+                    items.push(Some(Item::with_nbt(id, count, nbt)));
                 }
             }
             let mut items = items.into_iter();
@@ -338,6 +370,40 @@ mod tests {
                 feet: Some(Item::new("minecraft:leather_boots".to_owned(), 1)),
                 hand: Some(Item::new("minecraft:diamond_sword".to_owned(), 1)),
                 off_hand: Some(Item::new("minecraft:shield".to_owned(), 1)),
+            },
+        };
+        assert_eq!(decode(&encode(&message)), Some(message));
+    }
+
+    /// 带 NBT 的装备也要能原样往返——染色、模组物品的数据全在里面。
+    #[test]
+    fn round_trips_a_spawn_with_equipment_nbt() {
+        let nbt = vec![1u8, 2, 3, 4, 5];
+        let message = Message::Spawn {
+            id: "ragdoll-15".to_owned(),
+            anchor: 80,
+            origin: [0.0, 0.0, 0.0],
+            slim: false,
+            skin: None,
+            equipment: Equipment {
+                head: Some(Item::with_nbt(
+                    "minecraft:leather_helmet".to_owned(),
+                    1,
+                    Some(nbt.clone()),
+                )),
+                chest: Some(Item::with_nbt(
+                    "other:ruby_chestplate".to_owned(),
+                    1,
+                    Some(nbt.clone()),
+                )),
+                legs: None,
+                feet: Some(Item::new("minecraft:leather_boots".to_owned(), 1)),
+                hand: Some(Item::with_nbt(
+                    "minecraft:diamond_sword".to_owned(),
+                    1,
+                    Some(nbt.clone()),
+                )),
+                off_hand: None,
             },
         };
         assert_eq!(decode(&encode(&message)), Some(message));

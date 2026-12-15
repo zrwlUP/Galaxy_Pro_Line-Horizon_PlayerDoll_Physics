@@ -335,9 +335,18 @@ pub fn equipment_of(host: &mut dyn ServerHost, entity: u32) -> Equipment {
     out
 }
 
-/// 一件物品 → 渲染要用的（id 与数量）。
+/// 一件物品 → 渲染要用的（id、数量与 NBT）。
+///
+/// NBT 是 `ItemStack` 的网络格式：里面有 `id` / `count` / `components`，
+/// 染色、附魔、模组物品的数据全在 `components` 里。客户端用它还原真正的
+/// 物品——光看物品 id 分不出染色的皮革盔甲和没染的，也认不出模组物品与鞘翅。
 fn item_of(host: &mut dyn ServerHost, stack: &ItemStack) -> Item {
-    Item::new(stack.item().id(host).to_owned(), stack.count())
+    let id = stack.item().id(host).to_owned();
+    let count = stack.count();
+    let nbt = stack
+        .to_nbt(host)
+        .and_then(|compound| mod_api::Tag::Compound(compound).to_network_bytes().ok());
+    Item::with_nbt(id, count, nbt)
 }
 
 /// 生成一具布娃娃，并把它广播出去。
@@ -511,11 +520,23 @@ fn summon_anchor(host: &mut dyn ServerHost, level: LevelRef, position: Vec3) -> 
     // 它 ⇒ 原版一直摆手（用户实测）。`minecraft:scale` 是**可同步**属性，服务端
     // 设了客户端也会收到 ⇒ 客户端的盒子跟着缩到 0.0625 倍（≈ 3.7 cm × 12 cm），
     // 实际上就是"0"。
+    //
+    // ⚠️ `set_attribute_base` 在"属性不在该实体类型的属性集里"时**失败**（只返回
+    // `false`，不报错）。所以这个属性必须在注册期用 `declare_entity_attributes`
+    // 声明（见 `lib.rs` 的 `register`）——以前没声明、返回值也没检查，于是 scale
+    // 压根没设上，客户端的盒子一直是村民大小（用户实测"无效"）。
     {
         let anchor = host.entity(entity);
         let living = anchor.and_then(|anchor| host.living(anchor));
         if let Some(living) = living {
-            living.set_attribute_base(&mut *host, ANCHOR_SCALE_ATTRIBUTE, ANCHOR_SCALE);
+            if !living.set_attribute_base(&mut *host, ANCHOR_SCALE_ATTRIBUTE, ANCHOR_SCALE) {
+                // 设不上 ⇒ 客户端的碰撞箱还是村民大小。把这件事说清楚，
+                // 别让它悄悄退回到"玩家被尸体推开"的旧毛病。
+                eprintln!(
+                    "[galaxy_physics] 锚点的 {ANCHOR_SCALE_ATTRIBUTE} 设不上（属性不在属性集里？），\
+                     客户端仍会保留村民大小的碰撞箱。"
+                );
+            }
         }
     }
     // 登记 id：`entity_size` 钩子据此把锚点的碰撞箱清零（见 [`is_anchor`]）。
@@ -528,13 +549,13 @@ fn summon_anchor(host: &mut dyn ServerHost, level: LevelRef, position: Vec3) -> 
 /// `minecraft:scale` 是引擎注册表里唯一能改实体盒子尺寸的属性（没有
 /// `generic.width` / `generic.height`），而且它**可同步**：服务端设了，
 /// 客户端的实体副本也会跟着缩。
-const ANCHOR_SCALE_ATTRIBUTE: &str = "minecraft:scale";
+pub const ANCHOR_SCALE_ATTRIBUTE: &str = "minecraft:scale";
 
 /// 锚点碰撞箱缩到多少。
 ///
 /// 属性下限是 0.0625，就取下限：村民盒子 0.6 × 1.95 ⇒ 缩完是 0.0375 × 0.122，
 /// 实际上就是"0"。
-const ANCHOR_SCALE: f64 = 0.0625;
+pub const ANCHOR_SCALE: f64 = 0.0625;
 
 /// 锚点实体的 NBT。
 ///
@@ -735,6 +756,17 @@ fn follow_anchor(host: &mut dyn ServerHost, active: &mut Active, root: Vec3) {
     };
     let _ = entity.teleport_to(&mut *host, [root.x, root.y, root.z], None);
     let _ = entity.set_velocity(&mut *host, [0.0, 0.0, 0.0]);
+    // 碰撞箱：**每 tick** 把 `minecraft:scale` 压回最小。
+    //
+    // 为什么每 tick 都设（而不是只在生成时设一次）：
+    // 客户端是**自己算**别人实体的碰撞盒的（`entity_size` 钩子文档："a client's
+    // copies of other entities … keep vanilla's size" ⇒ 钩子管不到客户端副本），
+    // 而它算的时候读 `minecraft:scale`（`dimensions_for_pose` 文档："minecraft:scale
+    // included"）。scale 是**同步属性**，所以客户端拿到的值必须是对的。
+    // 每 tick 重设一次，就不管客户端是何时创建/更新这个副本的了。
+    if let Some(living) = host.living(entity) {
+        let _ = living.set_attribute_base(&mut *host, ANCHOR_SCALE_ATTRIBUTE, ANCHOR_SCALE);
+    }
     active.anchor_pos = root;
 }
 

@@ -269,6 +269,19 @@ impl PhysicsWorld {
                 bodies[index].integrate_transform(h);
             }
 
+            // **硬约束**：姿态积分之后，把散开的肢体拉回去。
+            //
+            // 软约束（Baumgarte）只给"速度目标"，回拉速度还被
+            // `max_bias_velocity` 钳着，所以被方块压住时误差会一直攒着：
+            // 手离身体很远，然后被慢慢拽回来（用户说的"散架 + 慢慢复原"）。
+            // 这里在误差产生的**那一刻**直接投影掉，超出的部分绝不留存。
+            //
+            // 放在姿态积分之后：误差正是在那一步产生的；放在之前会被
+            // 随后的积分覆盖掉。
+            for &index in &active_joints {
+                joints[index].project_positions(bodies.as_mut_slice());
+            }
+
             for contact in &contacts {
                 let a_id = bodies[contact.a].id().to_string();
                 *impulses.entry(a_id).or_insert(0.0) += contact.normal_impulse;

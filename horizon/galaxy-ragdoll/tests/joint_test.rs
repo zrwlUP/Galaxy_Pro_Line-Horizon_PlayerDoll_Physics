@@ -137,3 +137,88 @@ fn twist_limit_restores_angle_inside_range() {
         joint.twist_angle(&bodies)
     );
 }
+
+/// **硬约束**：被"按住"（持续外力）时，肢体绝不允许散开。
+///
+/// 这是用户明确要的："肢体绝不允许散开"。软约束做不到——位置误差只以
+/// 速度目标进入求解，回拉速度还被 `max_bias_velocity` 钳着，所以被压住时
+/// 误差会一直攒着（用户看到的"散架 + 慢慢复原"）。
+///
+/// 这里模拟"方块搭在身上"：持续给子刚体一个把它往外拽的力，每 tick 都
+/// 解算 + 积分 + **硬投影**。
+#[test]
+fn the_hard_projection_never_lets_a_limb_come_apart() {
+    let mut bodies = vec![
+        box_body("parent", Vec3::new(0.0, 2.0, 0.0), 20.0),
+        box_body("child", Vec3::new(0.0, 1.4, 0.0), 1.0),
+    ];
+    let mut joint = joint(&bodies, std::f64::consts::PI, -std::f64::consts::PI, std::f64::consts::PI);
+
+    // 持续把子刚体往外拽（模拟被方块压住、只能被顶开）。
+    for _ in 0..200 {
+        bodies[1].set_linear_velocity(Vec3::new(0.0, -8.0, 0.0));
+        joint.pre_step(&mut bodies, DT);
+        for _ in 0..8 {
+            joint.solve_velocity(&mut bodies, DT);
+        }
+        bodies[0].integrate(Vec3::ZERO, DT);
+        bodies[1].integrate(Vec3::ZERO, DT);
+        // 硬约束：误差一大就拉回来。
+        joint.project_positions(&mut bodies);
+        assert!(
+            joint.anchor_error(&bodies) <= joint.max_projection() + 1.0e-6,
+            "硬约束之后锚点误差必须回到阈值内，实际 = {}（阈值 {}）",
+            joint.anchor_error(&bodies),
+            joint.max_projection()
+        );
+    }
+}
+
+/// 关掉硬约束（阈值 0）时，软约束**确实**会让肢体被扯开——这正是要修的现象。
+///
+/// 这条测试同时钉住两件事：硬约束是有意义的（关了就会散），以及阈值是有效的。
+#[test]
+fn without_the_hard_projection_a_limb_can_be_pulled_apart() {
+    let mut bodies = vec![
+        box_body("parent", Vec3::new(0.0, 2.0, 0.0), 20.0),
+        box_body("child", Vec3::new(0.0, 1.4, 0.0), 1.0),
+    ];
+    let mut joint = joint(&bodies, std::f64::consts::PI, -std::f64::consts::PI, std::f64::consts::PI);
+    joint.set_max_projection(0.0);
+
+    for _ in 0..200 {
+        bodies[1].set_linear_velocity(Vec3::new(0.0, -8.0, 0.0));
+        joint.pre_step(&mut bodies, DT);
+        for _ in 0..8 {
+            joint.solve_velocity(&mut bodies, DT);
+        }
+        bodies[0].integrate(Vec3::ZERO, DT);
+        bodies[1].integrate(Vec3::ZERO, DT);
+    }
+    assert!(
+        joint.anchor_error(&bodies) > joint.max_projection(),
+        "关掉硬约束后，软约束应当允许肢体被扯开（这才是要修的现象），实际 = {}",
+        joint.anchor_error(&bodies)
+    );
+}
+
+/// 硬约束不该影响**正常的小幅摆动**：误差没超阈值时，什么都不做。
+#[test]
+fn the_hard_projection_leaves_small_motions_alone() {
+    let mut bodies = vec![
+        box_body("parent", Vec3::new(0.0, 2.0, 0.0), 6.0),
+        box_body("child", Vec3::new(0.0, 1.4, 0.0), 2.0),
+    ];
+    let mut joint = joint(&bodies, std::f64::consts::PI, -std::f64::consts::PI, std::f64::consts::PI);
+
+    // 极小的扰动：远小于阈值。
+    bodies[1].set_position(Vec3::new(0.0, 1.45, 0.0));
+    let before = bodies[1].position();
+    let moved = joint.project_positions(&mut bodies);
+    assert_eq!(moved, 0.0, "误差没超阈值时不该投影");
+    assert_eq!(
+        bodies[1].position(),
+        before,
+        "误差没超阈值时位置不该被改"
+    );
+}
