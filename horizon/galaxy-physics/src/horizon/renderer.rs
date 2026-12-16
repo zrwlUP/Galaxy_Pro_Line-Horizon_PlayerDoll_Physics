@@ -296,7 +296,7 @@ impl EntityRenderer for RagdollRenderer {
         }
 
         // 披风：独立的一张贴图，画在躯干后面。
-        draw_cape(draw, &frame, segments, origin, model);
+        draw_cape(draw, &frame, segments, origin, model, &models.elytra);
 
         // 盔甲：压在皮肤之上。
         draw_armor(draw, &frame, segments, origin, &models.armor, &models.elytra);
@@ -307,26 +307,74 @@ impl EntityRenderer for RagdollRenderer {
     }
 }
 
+/// 披风贴图在图集里的**候选** sprite 名。
+///
+/// 披风是**另一张贴图**（玩家档案里的 `CAPE`），图集里的键名没有文档：
+/// 皮肤是 `skins/<哈希>`，披风可能也在 `skins/` 下，也可能单独一个 `capes/`。
+///
+/// ⇒ 两种都试；`model_part` 对不认识的 sprite 返回 false ⇒ 画不出来就换下一个。
+fn cape_sprites(sprite: &str) -> Vec<String> {
+    let mut out = vec![sprite.to_owned()];
+    if let Some(rest) = sprite.strip_prefix("skins/") {
+        out.push(format!("capes/{rest}"));
+        out.push(format!("cape/{rest}"));
+        out.push(format!("skins/cape_{rest}"));
+        out.push(rest.to_owned());
+    }
+    out
+}
+
+/// 找披风那个薄板部件。
+///
+/// ⚠️ **原版里披风与鞘翅共用同一个部件**（玩家模型里的 `cloak`：10×16×1 的薄板）：
+/// 披风用它挂一块披风的贴图，鞘翅用它当翅膀。
+///
+/// ⇒ 玩家模型里找 `cloak`/`cape`，**鞘翅的模型层里也要找**（原版的鞘翅层
+/// 就是这块薄板）。找不到或那块板子没有几何（空部件）都算没有。
+fn find_cape_part<'a>(player: &'a ModelPart, elytra: &'a [ModelPart]) -> Option<&'a ModelPart> {
+    for root in std::iter::once(player).chain(elytra.iter()) {
+        for name in ["cloak", "cape"] {
+            if let Some(part) = find_part(root, name) {
+                if !part.polygons.is_empty() {
+                    return Some(part);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 玩家**看得见**披风吗（设置里没把披风关掉）？
+fn cape_visible(frame: &state::EntityFrame) -> bool {
+    frame.skin_parts & SKIN_PART_CAPE != 0
+}
+
 /// 画披风。
 ///
-/// 披风是**独立的一张贴图**（玩家档案里的 `CAPE`），挂在躯干后面的
-/// `cloak` 部件上；玩家在设置里关掉披风就不画。
+/// 披风是**独立的一张贴图**（玩家档案里的 `CAPE`），挂在躯干后面那块
+/// 披风薄板上（`cloak` 部件）。
 ///
-/// ⚠️ 鞘翅的翅膀也用这张贴图（见 [`draw_armor`]）——Horizon 的原版渲染就是这样。
+/// ⚠️ 两条规矩：
+///
+/// * 玩家在设置里**关掉**披风 ⇒ 不画；
+/// * 穿着**鞘翅**时，鞘翅的翅膀用**披风的贴图**（原版就是这样，见 [`draw_armor`]），
+///   但披风本身照样画（用户实测：披风开着时尸体上要看得见披风）。
 fn draw_cape(
     draw: &mut dyn BlockEntityDrawContext,
     frame: &state::EntityFrame,
     segments: &[Segment],
     origin: [f64; 3],
     model: &ModelPart,
+    elytra: &[ModelPart],
 ) {
     let Some(cape) = frame.cape.as_deref() else {
         return;
     };
-    if frame.skin_parts & SKIN_PART_CAPE == 0 {
+    if !cape_visible(frame) {
         return;
     }
-    let Some(part) = find_part(model, "cloak").or_else(|| find_part(model, "cape")) else {
+    let Some(part) = find_cape_part(model, elytra) else {
+        // 找不到披风那块薄板 ⇒ 不画（宁可没有，也不要画成别的东西）。
         return;
     };
     let Some(body) = frame.bodies.get("body") else {
@@ -335,7 +383,11 @@ fn draw_cape(
     let Some(segment) = segments.iter().find(|segment| segment.node == "body") else {
         return;
     };
-    draw_segment_painted(draw, segment, body, origin, part, cape, TINT_WHITE, false);
+    for sprite in cape_sprites(cape) {
+        if draw_segment_painted(draw, segment, body, origin, part, &sprite, TINT_WHITE, false) {
+            return;
+        }
+    }
 }
 
 /// 画一段：把「胶囊中心 + 四元数」变成模型方块要用的位姿。
@@ -475,12 +527,19 @@ fn draw_armor(
 
         // 鞘翅：翅膀不是普通盔甲部件，走它自己的部件（见 `elytra_wings`）。
         if asset == equipment::ELYTRA_ASSET {
-            // 玩家有披风时，鞘翅的翅膀用**披风**的贴图——Horizon 的原版渲染
-            // 就是这样（披风与鞘翅共用一张贴图）。
-            let sprites: Vec<String> = match frame.cape.as_deref() {
-                Some(cape) => vec![cape.to_owned()],
-                None => sprites,
-            };
+            // 玩家**看得见**披风时，鞘翅的翅膀用**披风**的贴图——原版就是这样
+            // （披风与鞘翅共用那块薄板）。披风被关掉 ⇒ 用鞘翅自己的装备贴图。
+            //
+            // ⚠️ 但披风的贴图**不一定在图集里**（玩家把披风关掉 ⇒ 游戏没去下载
+            // 它）⇒ 披风的候选**排在前面但不是唯一**：画不出来就接着用鞘翅自己的
+            // 装备贴图。否则翅膀会整个消失（用户实测"鞘翅没显示"）。
+            let mut sprites = Vec::new();
+            if cape_visible(frame) {
+                if let Some(cape) = frame.cape.as_deref() {
+                    sprites.extend(cape_sprites(cape));
+                }
+            }
+            sprites.extend(equipment::armor_sprites(asset, slot));
             match elytra_wings(model, elytra) {
                 Some((left, right)) => {
                     let Some(body) = frame.bodies.get("body") else {
@@ -500,7 +559,7 @@ fn draw_armor(
                     }
                 }
                 None => {
-                    // 没有翅膀部件 ⇒ 退回物品模型（鞘翅的物品模型本身就是一副翅膀）。
+                    // 没找到翅膀部件 ⇒ 退回物品模型（鞘翅的物品模型本身就是一副翅膀）。
                     let Some(stack) = armor_set.as_ref().and_then(|set| set.pieces[index].clone())
                     else {
                         continue;
