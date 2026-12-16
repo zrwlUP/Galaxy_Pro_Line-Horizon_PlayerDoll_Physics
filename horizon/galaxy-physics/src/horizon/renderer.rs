@@ -75,6 +75,12 @@ pub const ENTITY_TYPE: &str = "galaxy_physics:ragdoll";
 const LAYER_WIDE: &str = "minecraft:player#main";
 /// 细手臂玩家模型层。
 const LAYER_SLIM: &str = "minecraft:player_slim#main";
+/// 鞘翅的模型层（翅膀可能在玩家模型里，也可能单独一层——几种都试）。
+const LAYER_ELYTRA: [&str; 3] = [
+    "minecraft:elytra#main",
+    "minecraft:elytra",
+    "minecraft:player#elytra",
+];
 
 /// 盔甲的模型层。
 ///
@@ -105,12 +111,109 @@ struct Models {
     slim: Option<ModelPart>,
     /// 盔甲模型：按槽位。
     armor: Vec<(ArmorSlot, ModelPart)>,
+    /// 鞘翅的翅膀模型（单独一层时才有；几种层名都试）。
+    elytra: Vec<ModelPart>,
+}
+
+/// 按"皮肤层位"改过的玩家模型（玩家在设置里关掉的那些层不画）。
+///
+/// 键是 `(细手臂?, 皮肤层位)`；同一组设置只改一次，之后直接复用。
+///
+/// 单独一个静态：改模型要**可变**借用，而渲染时盔甲模型那边要**不可变**借用
+/// 同一把锁——分开放才不会互相卡住。
+static VARIANTS: LazyLock<Mutex<std::collections::HashMap<(bool, u8), ModelPart>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// 皮肤层位（`PlayerModelPart`）与模型部件名的对应。
+///
+/// 原版：`CAPE=0x01, JACKET=0x02, LEFT_SLEEVE=0x04, RIGHT_SLEEVE=0x08,
+/// LEFT_PANTS=0x10, RIGHT_PANTS=0x20, HAT=0x40`。
+///
+/// ⚠️ **披风不在这里**：披风不是玩家模型里的一层（它是独立的一张贴图 +
+/// 一个单独的 `cloak` 部件），画法见 [`draw_cape`]。
+const SKIN_PART_PARTS: [(u8, &str); 6] = [
+    (0x40, "hat"),
+    (0x02, "jacket"),
+    (0x04, "left_sleeve"),
+    (0x08, "right_sleeve"),
+    (0x10, "left_pants"),
+    (0x20, "right_pants"),
+];
+
+/// 披风层位（`PlayerModelPart.CAPE`）。
+const SKIN_PART_CAPE: u8 = 0x01;
+
+/// 按皮肤层位备好一份玩家模型（关掉的层不画）。
+///
+/// 收包时做一次（每种设置只做一次，之后直接复用）。
+pub fn ensure_variant(slim: bool, bits: u8) {
+    if bits == super::server::ALL_SKIN_PARTS {
+        return;
+    }
+    let Ok(models) = MODELS.lock() else {
+        return;
+    };
+    let key = (slim, bits);
+    if VARIANTS
+        .lock()
+        .map(|variants| variants.contains_key(&key))
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let base = if slim {
+        models.slim.clone()
+    } else {
+        models.wide.clone()
+    };
+    let Some(mut model) = base else {
+        return;
+    };
+    for (bit, name) in SKIN_PART_PARTS {
+        if bits & bit == 0 {
+            hide_named(&mut model, name);
+        }
+    }
+    if let Ok(mut variants) = VARIANTS.lock() {
+        variants.insert(key, model);
+    }
+}
+
+/// 在模型树里按名字找部件并把它藏起来（连它的子部件一起不画）。
+fn hide_named(part: &mut ModelPart, name: &str) -> bool {
+    if let Some(child) = part.get_child_mut(name) {
+        child.visible = false;
+        return true;
+    }
+    for (_, child) in part.children_mut() {
+        if hide_named(child, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 在模型树里按名字找部件（递归）。
+fn find_part<'a>(part: &'a ModelPart, name: &str) -> Option<&'a ModelPart> {
+    if let Some(child) = part.get_child(name) {
+        return Some(child);
+    }
+    for (_, child) in part.children() {
+        if let Some(found) = find_part(child, name) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// 烘焙玩家模型与盔甲模型（客户端 setup 时调用）。
 pub fn bake(host: &dyn ClientHost) {
     let wide = host.bake_layer(LAYER_WIDE);
     let slim = host.bake_layer(LAYER_SLIM);
+    let elytra = LAYER_ELYTRA
+        .iter()
+        .filter_map(|layer| host.bake_layer(layer))
+        .collect();
     let armor = ARMOR_LAYERS
         .iter()
         .filter_map(|(slot, layer)| host.bake_layer(layer).map(|model| (*slot, model)))
@@ -119,6 +222,7 @@ pub fn bake(host: &dyn ClientHost) {
         models.wide = wide;
         models.slim = slim;
         models.armor = armor;
+        models.elytra = elytra;
     }
 }
 
@@ -162,10 +266,18 @@ impl EntityRenderer for RagdollRenderer {
         let Ok(models) = MODELS.lock() else {
             return Ok(());
         };
-        let model = if frame.slim {
-            models.slim.as_ref()
+        let Ok(variants) = VARIANTS.lock() else {
+            return Ok(());
+        };
+        // 玩家模型：按"皮肤层位"取（玩家在设置里关掉的层，这具尸体上一样关）。
+        let model = if frame.skin_parts == super::server::ALL_SKIN_PARTS {
+            if frame.slim {
+                models.slim.as_ref()
+            } else {
+                models.wide.as_ref()
+            }
         } else {
-            models.wide.as_ref()
+            variants.get(&(frame.slim, frame.skin_parts))
         };
         let Some(model) = model else {
             return Ok(());
@@ -183,13 +295,47 @@ impl EntityRenderer for RagdollRenderer {
             draw_segment(draw, segment, body, origin, part, skin);
         }
 
+        // 披风：独立的一张贴图，画在躯干后面。
+        draw_cape(draw, &frame, segments, origin, model);
+
         // 盔甲：压在皮肤之上。
-        draw_armor(draw, &frame, segments, origin, &models.armor);
+        draw_armor(draw, &frame, segments, origin, &models.armor, &models.elytra);
 
         // 两只手拿着的东西。
         draw_hand_items(draw, &frame, segments, origin, model);
         Ok(())
     }
+}
+
+/// 画披风。
+///
+/// 披风是**独立的一张贴图**（玩家档案里的 `CAPE`），挂在躯干后面的
+/// `cloak` 部件上；玩家在设置里关掉披风就不画。
+///
+/// ⚠️ 鞘翅的翅膀也用这张贴图（见 [`draw_armor`]）——Horizon 的原版渲染就是这样。
+fn draw_cape(
+    draw: &mut dyn BlockEntityDrawContext,
+    frame: &state::EntityFrame,
+    segments: &[Segment],
+    origin: [f64; 3],
+    model: &ModelPart,
+) {
+    let Some(cape) = frame.cape.as_deref() else {
+        return;
+    };
+    if frame.skin_parts & SKIN_PART_CAPE == 0 {
+        return;
+    }
+    let Some(part) = find_part(model, "cloak").or_else(|| find_part(model, "cape")) else {
+        return;
+    };
+    let Some(body) = frame.bodies.get("body") else {
+        return;
+    };
+    let Some(segment) = segments.iter().find(|segment| segment.node == "body") else {
+        return;
+    };
+    draw_segment_painted(draw, segment, body, origin, part, cape, TINT_WHITE, false);
 }
 
 /// 画一段：把「胶囊中心 + 四元数」变成模型方块要用的位姿。
@@ -203,13 +349,15 @@ fn draw_segment(
     part: &ModelPart,
     sprite: &str,
 ) -> bool {
-    draw_segment_tinted(draw, segment, body, origin, part, sprite, TINT_WHITE)
+    draw_segment_painted(draw, segment, body, origin, part, sprite, TINT_WHITE, true)
 }
 
-/// 画一段，带 tint：染色的皮革盔甲要靠 tint 上色。
+/// 画一段**盔甲**：贴图找不到时**什么都不画**。
 ///
-/// 返回皮肤贴图有没有画出来（sprite 不在图集里就是没有）。
-fn draw_segment_tinted(
+/// ⚠️ 盔甲**绝不能**退回皮肤贴图：盔甲层上叠一层皮肤贴图，就是用户实测看到的
+/// "官方默认的皮肤纹理"（模组盔甲的贴图名拼错 ⇒ 找不到 ⇒ 画上皮肤）。
+/// 宁可少画一件盔甲，也不要画成别的东西。
+fn draw_armor_part(
     draw: &mut dyn BlockEntityDrawContext,
     segment: &Segment,
     body: &crate::physics::state::BodyTransform,
@@ -217,6 +365,25 @@ fn draw_segment_tinted(
     part: &ModelPart,
     sprite: &str,
     tint: u32,
+) -> bool {
+    draw_segment_painted(draw, segment, body, origin, part, sprite, tint, false)
+}
+
+/// 画一段，带 tint。
+///
+/// `fallback_skin`：贴图找不到时是否退回原版默认皮肤（只有**皮肤**该退；
+/// 盔甲不该退，见 [`draw_armor_part`]）。
+///
+/// 返回贴图有没有画出来（sprite 不在图集里就是没有）。
+fn draw_segment_painted(
+    draw: &mut dyn BlockEntityDrawContext,
+    segment: &Segment,
+    body: &crate::physics::state::BodyTransform,
+    origin: [f64; 3],
+    part: &ModelPart,
+    sprite: &str,
+    tint: u32,
+    fallback_skin: bool,
 ) -> bool {
     draw.push();
     // 1. 位移到该段相对渲染原点的位置（= 相对锚点实体的位置）。
@@ -240,19 +407,23 @@ fn draw_segment_tinted(
     // 5. 画。皮肤还没下好时退回原版默认皮肤——**绝不因为拿不到皮肤就不画**。
     //    盔甲没有默认皮肤可退：贴图不在图集里就是没有。
     let ok = draw.model_part(part, sprite, tint)
-        || (tint == TINT_WHITE && draw.model_part(part, FALLBACK_SKIN, tint));
+        || (fallback_skin && draw.model_part(part, FALLBACK_SKIN, tint));
     draw.pop();
     ok
 }
 
 /// 画死者身上的盔甲。
 ///
-/// **双轨**（用户定的取向）：
+/// **一律走装备贴图**（`model_part` + 装备资产的 sprite）：
 ///
-/// * **原版盔甲** → 仍走装备资产贴图（`model_part` + `humanoid/<材质>`），
-///   形状和原版一模一样；染色的颜色从物品的 NBT 里取，做 tint。
-/// * **模组盔甲 / 鞘翅** → 走 `draw.item`（游戏自己的物品模型解析），
-///   资源包、模组自己的模型都认。
+/// * 原版盔甲 → `entity/equipment/humanoid/<材质>`（护腿是 `humanoid_leggings`）。
+/// * 模组盔甲 → `<模组>:entity/equipment/humanoid/<资产>`——用**它自己的**装备贴图，
+///   资源包改那张贴图就生效。
+/// * 染色的颜色从物品 NBT 的 `minecraft:dyed_color` 取，做 tint 乘在贴图上
+///   （装备贴图是灰白的，乘上染料色就是正确的颜色）。
+///
+/// ⚠️ **不走物品模型**（`draw.item`）：物品模型画出来是"背包里那个图标"（一片扁的），
+/// 叠在玩家模型上又怪又不像盔甲——用户实测"染色盔甲以错误的方式渲染"。
 ///
 /// 各槽位画哪些部件照搬主模组 `RagdollArmorRenderer.partsFor`：
 /// 头盔画头（连同帽子那层），胸甲画躯干与两条手臂，护腿画躯干与两条腿，
@@ -263,8 +434,9 @@ fn draw_armor(
     segments: &[Segment],
     origin: [f64; 3],
     armor: &[(ArmorSlot, ModelPart)],
+    elytra: &[ModelPart],
 ) {
-    // 解好的盔甲（收包时解好的真物品）。没有就只按物品 id 画原版盔甲。
+    // 解好的盔甲（收包时解好的真物品）：染色颜色与（鞘翅的退路）真物品都在这儿。
     let armor_set = state::armor_of(&frame.id);
     for (index, (slot, item)) in [
         (ArmorSlot::Head, &frame.equipment.head),
@@ -282,122 +454,181 @@ fn draw_armor(
             continue;
         };
 
-        // **染色过的盔甲** → 走物品模型。
+        // 装备资产 → 装备贴图 sprite（**逐个试**，见 [`equipment::armor_sprites`]）。
         //
-        // 为什么不用"装备贴图 + tint"：`model_part` 的贴图是**乘以** tint 的
-        // （SDK 文档："its faces textured from `sprite` … times the 0xRRGGBB `tint`"），
-        // 所以只有当贴图本身是**灰白**时，乘染色色才对。Horizon 的皮革装备贴图
-        // 到底是不是灰白，模组这边无从断言——猜错就是"染色显示成怪颜色"。
-        //
-        // 走物品模型就没有这个疑问：游戏自己的物品渲染读 `minecraft:dyed_color`
-        // 上色，染出来**必然**和背包里看到的一致。
-        let dyed = armor_set
-            .as_ref()
-            .and_then(|set| set.colors[index])
-            .is_some();
-        if dyed {
-            let Some(stack) = armor_set.as_ref().and_then(|set| set.pieces[index].clone())
-            else {
-                // 解不出真物品就不画：宁可没有，也不要画成别的东西。
-                continue;
-            };
-            draw_armor_item(draw, frame, origin, model, slot, &stack);
-            continue;
-        }
-
-        // 未染色的盔甲：用**装备资产**画。
-        //
-        // 资产 id 是这件盔甲真正的身份：原版是 `minecraft:diamond`，
-        // 模组是 `mythicupgrades:ametrine` 这样的（写在物品定义的
-        // `minecraft:equippable` 组件里，服务端读出来发给我们）。
-        //
-        // ⇒ 模组盔甲**能画对形状**，而且用的是它自己的装备贴图，
-        // 资源包改那张贴图就生效。
+        // **这是模组盔甲真正的身份**：原版从物品 id 推（`minecraft:diamond_chestplate`
+        // → `minecraft:diamond`），模组从物品定义的 `minecraft:equippable` 组件的
+        // `asset_id` 读（服务端读出来发给我们；见 `server::equipment_asset_of`）。
         let Some(asset) = item.asset.as_deref() else {
             continue;
         };
-        let Some(sprite) = equipment::armor_sprite(asset, slot) else {
+        let sprites = equipment::armor_sprites(asset, slot);
+        if sprites.is_empty() {
             continue;
+        }
+
+        // 染色：装备贴图是灰白的，tint 是**乘**在贴图上的 ⇒ 乘上染料色。
+        let tint = match armor_set.as_ref().and_then(|set| set.colors[index]) {
+            Some(color) => color & 0x00FF_FFFF,
+            None => TINT_WHITE,
         };
-        for (node, part_names) in armor_parts(slot) {
-            let Some(body) = frame.bodies.get(*node) else {
-                continue;
+
+        // 鞘翅：翅膀不是普通盔甲部件，走它自己的部件（见 `elytra_wings`）。
+        if asset == equipment::ELYTRA_ASSET {
+            // 玩家有披风时，鞘翅的翅膀用**披风**的贴图——Horizon 的原版渲染
+            // 就是这样（披风与鞘翅共用一张贴图）。
+            let sprites: Vec<String> = match frame.cape.as_deref() {
+                Some(cape) => vec![cape.to_owned()],
+                None => sprites,
             };
-            let Some(segment) = segments.iter().find(|segment| segment.node == *node) else {
-                continue;
-            };
-            for part_name in part_names.iter() {
-                let Some(part) = model.get_child(part_name) else {
+            match elytra_wings(model, elytra) {
+                Some((left, right)) => {
+                    let Some(body) = frame.bodies.get("body") else {
+                        continue;
+                    };
+                    let Some(segment) = segments.iter().find(|segment| segment.node == "body") else {
+                        continue;
+                    };
+                    for sprite in &sprites {
+                        let mut drew = false;
+                        for part in [left, right] {
+                            drew |= draw_armor_part(draw, segment, body, origin, part, sprite, tint);
+                        }
+                        if drew {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    // 没有翅膀部件 ⇒ 退回物品模型（鞘翅的物品模型本身就是一副翅膀）。
+                    let Some(stack) = armor_set.as_ref().and_then(|set| set.pieces[index].clone())
+                    else {
+                        continue;
+                    };
+                    draw_item_at_body(draw, frame, origin, &stack);
+                }
+            }
+            continue;
+        }
+
+        // 逐个候选 sprite 试：第一个画得出来的算对。
+        for sprite in &sprites {
+            let mut drew_any = false;
+            for (node, part_names) in armor_parts(slot) {
+                let Some(body) = frame.bodies.get(*node) else {
                     continue;
                 };
-                draw_segment_tinted(draw, segment, body, origin, part, &sprite, TINT_WHITE);
+                let Some(segment) = segments.iter().find(|segment| segment.node == *node) else {
+                    continue;
+                };
+                for part_name in part_names.iter() {
+                    let Some(part) = model.get_child(part_name) else {
+                        continue;
+                    };
+                    drew_any |= draw_armor_part(draw, segment, body, origin, part, sprite, tint);
+                }
+            }
+            if drew_any {
+                break;
             }
         }
     }
 }
 
-/// 画一件模组盔甲：用它自己的物品模型，贴在它该在的部位上。
+/// 鞘翅的翅膀部件（左右各一）。
 ///
-/// 物品模型是"盔甲的平面图标"，形状与原版盔甲不同——但模组盔甲本来就没有
-/// 原版的形状可言，而这样它**至少能显示出来**，并且尊重资源包
-/// （游戏自己的物品模型解析会读资源包）。
+/// 翅膀**可能在玩家模型里**（子部件名带 `wing`），也**可能在单独的模型层里**
+/// （原版是 `minecraft:elytra`）——按**名字**找，不写死部件名：
+/// 不同实现里它可能叫 `left_wing` / `elytra_left_wing` / `wing_left`。
+fn elytra_wings<'a>(
+    player: &'a ModelPart,
+    elytra: &'a [ModelPart],
+) -> Option<(&'a ModelPart, &'a ModelPart)> {
+    if let Some(wings) = find_wings(player) {
+        return Some(wings);
+    }
+    for layer in elytra {
+        if let Some(wings) = find_wings(layer) {
+            return Some(wings);
+        }
+    }
+    None
+}
+
+/// 在模型树里找「左翅膀 + 右翅膀」。
+fn find_wings(root: &ModelPart) -> Option<(&ModelPart, &ModelPart)> {
+    let mut left = None;
+    let mut right = None;
+    collect_wings(root, &mut left, &mut right, 0);
+    match (left, right) {
+        (Some(left), Some(right)) => Some((left, right)),
+        _ => None,
+    }
+}
+
+/// 递归找名字里带 `wing` 的部件（左边一个、右边一个）。
+fn collect_wings<'a>(
+    part: &'a ModelPart,
+    left: &mut Option<&'a ModelPart>,
+    right: &mut Option<&'a ModelPart>,
+    depth: u32,
+) {
+    if depth > 4 {
+        return;
+    }
+    for (name, child) in part.children() {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("wing") {
+            if lower.contains("left") {
+                *left = Some(child);
+            } else if lower.contains("right") {
+                *right = Some(child);
+            }
+        }
+        collect_wings(child, left, right, depth + 1);
+    }
+}
+
+/// 把一件物品画在**躯干**上（物品模型那一路）。
 ///
-/// ⚠️ **这是当前 SDK 下的妥协**，也是值得给上游提的一个 issue：
+/// ⚠️ 这是**退路**，不是常规画法：物品模型是"盔甲的平面图标"，形状与原版盔甲
+/// 不同。常规画法是装备贴图（见 [`draw_armor`]）。
 ///
-/// 原版画玩家盔甲用的是「盔甲模型 + 物品的材质与染色」，形状是盔甲的形状。
-/// 而模组这边只有两条路：
-///
-/// * `model_part` + sprite 名 ⇒ 只能画**贴图**，画不出模组自己的模型，
-///   也拿不到物品的染色（贴图是乘 tint 的；皮革装备贴图是不是灰白，
-///   模组这边无从断言，猜错就是"染色显示成怪颜色"）；
-/// * `draw.item` ⇒ 物品模型，染色与资源包都对，但形状是物品图标。
-///
-/// 一个「用物品的模型渲染盔甲层」的接口（让模组把真物品交给盔甲层去画）
-/// 才能两者兼得。见 `ISSUE_DRAFT.md`。
-fn draw_armor_item(
+/// 什么时候用：鞘翅在模型里找不到翅膀部件（`left_wing` / `right_wing`）时，
+/// 退到物品模型——鞘翅的物品模型本身就是一副翅膀的形状，至少能显示出来，
+/// 而且尊重资源包（游戏自己的物品模型解析会读资源包）。
+fn draw_item_at_body(
     draw: &mut dyn BlockEntityDrawContext,
     frame: &state::EntityFrame,
     origin: [f64; 3],
-    model: &ModelPart,
-    slot: ArmorSlot,
     stack: &ItemStack,
 ) {
-    // 物品模型画在"该部位的中心"：与盔甲贴图同一套变换，再往里收一点。
-    for (node, part_names) in armor_parts(slot) {
-        let Some(body) = frame.bodies.get(*node) else {
-            continue;
-        };
-        for part_name in part_names.iter() {
-            let Some(part) = model.get_child(part_name) else {
-                continue;
-            };
-            draw.push();
-            let offset = [
-                (body.position.x - origin[0]) as f32,
-                (body.position.y - origin[1]) as f32,
-                (body.position.z - origin[2]) as f32,
-            ];
-            draw.translate(offset);
-            apply_orientation(draw, body.orientation);
-            draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
-            draw.scale([-1.0, -1.0, 1.0]);
-            // 物品模型画在部件的枢轴上（与原版手持物同一套：手臂枢轴 → 物品）。
-            draw.translate([part.x / 16.0, part.y / 16.0, part.z / 16.0]);
-            if part.z_rot != 0.0 {
-                draw.rotate_about([0.0, 0.0, 1.0], part.z_rot.to_degrees(), [0.0; 3]);
-            }
-            if part.y_rot != 0.0 {
-                draw.rotate_about([0.0, 1.0, 0.0], part.y_rot.to_degrees(), [0.0; 3]);
-            }
-            if part.x_rot != 0.0 {
-                draw.rotate_about([1.0, 0.0, 0.0], part.x_rot.to_degrees(), [0.0; 3]);
-            }
-            // 盔甲物品是"穿在身上"的：原版用 `Fixed`（平贴）显示，
-            // 再往身体方向收一点，免得浮在外面。
-            draw.item(stack, ItemDisplayContext::Fixed, None, 0);
-            draw.pop();
-        }
-    }
+    let Some(body) = frame.bodies.get("body") else {
+        return;
+    };
+    let Some(segment) = player_model::segments(frame.slim)
+        .iter()
+        .find(|segment| segment.node == "body")
+    else {
+        return;
+    };
+    draw.push();
+    let offset = [
+        (body.position.x - origin[0]) as f32,
+        (body.position.y - origin[1]) as f32,
+        (body.position.z - origin[2]) as f32,
+    ];
+    draw.translate(offset);
+    apply_orientation(draw, body.orientation);
+    draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
+    draw.scale([-1.0, -1.0, 1.0]);
+    draw.translate([
+        -(segment.center[0] as f32),
+        -(segment.center[1] as f32),
+        -(segment.center[2] as f32),
+    ]);
+    draw.item(stack, ItemDisplayContext::Fixed, None, 0);
+    draw.pop();
 }
 
 /// 各槽位的盔甲要画哪些部件：`(物理节点名, 模型部件名)`。
@@ -438,19 +669,21 @@ fn draw_hand_items(
     origin: [f64; 3],
     model: &ModelPart,
 ) {
+    // 主手在哪只胳膊：玩家可以在设置里把主手换成左手（"自定义皮肤"那一栏）。
+    let (main_arm, off_arm) = if frame.main_hand_left {
+        (
+            ("armL", "left_arm", ItemDisplayContext::ThirdPersonLeftHand),
+            ("armR", "right_arm", ItemDisplayContext::ThirdPersonRightHand),
+        )
+    } else {
+        (
+            ("armR", "right_arm", ItemDisplayContext::ThirdPersonRightHand),
+            ("armL", "left_arm", ItemDisplayContext::ThirdPersonLeftHand),
+        )
+    };
     for (node, part_name, hand, display) in [
-        (
-            "armR",
-            "right_arm",
-            mod_api::Hand::Main,
-            ItemDisplayContext::ThirdPersonRightHand,
-        ),
-        (
-            "armL",
-            "left_arm",
-            mod_api::Hand::Off,
-            ItemDisplayContext::ThirdPersonLeftHand,
-        ),
+        (main_arm.0, main_arm.1, mod_api::Hand::Main, main_arm.2),
+        (off_arm.0, off_arm.1, mod_api::Hand::Off, off_arm.2),
     ] {
         // 真物品优先（带组件：染色、名字、模组物品的数据）。
         // 解不出来就退回「物品键 + 数量」——至少画得出是什么东西。
@@ -470,7 +703,10 @@ fn draw_hand_items(
         let Some(part) = model.get_child(part_name) else {
             continue;
         };
-        let left = matches!(hand, mod_api::Hand::Off);
+        // ⚠️ 偏移看的是**胳膊**（不是"主手/副手"）：原版 `HeldItemLayer` 是按
+        // `HumanoidArm`（左胳膊还是右胳膊）选那一套变换与显示上下文的。
+        // 玩家把主手换成左手时，东西在**左胳膊**里 ⇒ 用左手的那一套。
+        let left = node == "armL";
 
         draw.push();
         // 1. 与身体同一套变换（Java `applySegment`）。

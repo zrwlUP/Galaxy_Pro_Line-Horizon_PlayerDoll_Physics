@@ -11,10 +11,12 @@
 //!
 //! * 头盔/胸甲/靴子 → 实体图集里的 `entity/equipment/humanoid/<资产>`
 //! * 护腿 → `entity/equipment/humanoid_leggings/<资产>`
+//! * 鞘翅 → `entity/equipment/wings/<资产>`
 //!
 //! 资产名就是盔甲的材质（`diamond`、`leather`、`iron`、`gold`、`chainmail`、
-//! `netherite`、`turtle_scute`）。这里按物品 id 推出来——原版盔甲的物品 id 就是
-//! `<材质>_<部位>`，只有海龟壳是 `turtle_helmet` 而资产叫 `turtle_scute`。
+//! `netherite`、`turtle_scute`）。原版盔甲按物品 id 推（物品 id 就是
+//! `<材质>_<部位>`，只有海龟壳是 `turtle_helmet` 而资产叫 `turtle_scute`）；
+//! 模组盔甲的资产写在物品定义的 `minecraft:equippable` 组件里（`asset_id`）。
 //!
 //! ## 为什么要带 NBT
 //!
@@ -22,12 +24,13 @@
 //! 光看 id 分不出来。所以装备里还带一份 `ItemStack` 的 NBT（`id` / `count` /
 //! `components`），客户端据此还原出**真正的物品**。
 //!
-//! 有了真物品就能分两路画：
+//! 有了真物品就能拿到**染色颜色**（`minecraft:dyed_color`）：装备贴图是灰白的
+//! （原版皮革装备贴图本来就是给染色用的），而 `model_part` 的 tint 是**乘**在
+//! 贴图上的 ⇒ 乘上染料色就是正确的颜色，和背包里看到的一致。
 //!
-//! * **原版盔甲** → 仍走装备资产贴图（`model_part` + `humanoid/<材质>`），
-//!   形状与原版一致；染色靠 NBT 里的颜色做 tint。
-//! * **模组盔甲 / 鞘翅** → 走 `draw.item`（游戏自己的物品模型解析），
-//!   资源包与物品模型都认，模组自己的盔甲也能显示。
+//! ⚠️ **盔甲一律走装备贴图**（`model_part` + sprite），不走物品模型：
+//! 物品模型画出来的是"背包里那个图标"（扁片），叠在玩家模型上又怪又不像盔甲
+//! （用户实测"染色盔甲以错误的方式渲染，还叠加了默认皮肤纹理"）。
 
 /// 一件盔甲的**装备资产**（equipment asset）。
 ///
@@ -215,27 +218,73 @@ impl ArmorSlot {
     }
 }
 
-/// 盔甲贴图在实体图集里的 sprite 名。
+/// 鞘翅的装备资产。
 ///
-/// * **原版**：`minecraft:diamond` → `entity/equipment/humanoid/diamond`；
-///   护腿 → `entity/equipment/humanoid_leggings/diamond`。
-/// * **模组**：资产自己的名字就是 sprite 名（模组的装备模型里写着
-///   `"texture": "mythicupgrades:ametrine"`）。
-pub fn armor_sprite(asset_id: &str, slot: ArmorSlot) -> Option<String> {
-    let layer = if slot.leggings() {
+/// 鞘翅是**唯一**"层由物品自己决定"的装备：它穿在胸槽，但贴图在 `wings` 层
+/// （原版就是 `textures/entity/equipment/wings/elytra.png`），不在 `humanoid` 层。
+pub const ELYTRA_ASSET: &str = "minecraft:elytra";
+
+/// 装备贴图在哪一层。
+///
+/// * 护腿单独一层（`humanoid_leggings`），其余三件共用 `humanoid`。
+/// * 鞘翅例外：它是 `wings` 层（由物品本身决定，不由槽位决定）。
+pub fn armor_layer(asset_id: &str, slot: ArmorSlot) -> &'static str {
+    if asset_id == ELYTRA_ASSET {
+        return "wings";
+    }
+    if slot.leggings() {
         "humanoid_leggings"
     } else {
         "humanoid"
+    }
+}
+
+/// 盔甲贴图在实体图集里的 sprite 名**候选**（按顺序试，第一个画得出来的算对）。
+///
+/// ⚠️ 为什么要候选：SDK 的文档只说「sprite 名 = 贴图相对
+/// `assets/<命名空间>/textures/` 的路径」（原版不带命名空间、模组带），
+/// 但**装备贴图这一族是由装备资产驱动的**，命名规则未必一样：
+///
+/// * 原版可能是 `entity/equipment/humanoid/leather`（不带命名空间），
+///   也可能是 `minecraft:entity/equipment/humanoid/leather`（带）；
+/// * 模组一定是 `mythicupgrades:entity/equipment/humanoid/ametrine`。
+///
+/// `model_part` 对**不认识的 sprite 返回 false**（SDK 文档："False for an
+/// unknown sprite"）⇒ 可以逐个试，**画不出来就换下一个**。
+///
+/// 这比"猜一个"稳：猜错的后果是盔甲**画成别的东西**（旧实现会退回皮肤贴图，
+/// 用户实测看到"盔甲上叠着默认皮肤纹理"），而试错的最坏后果只是"画不出来"。
+pub fn armor_sprites(asset_id: &str, slot: ArmorSlot) -> Vec<String> {
+    let Some((namespace, name)) = asset_id.split_once(':') else {
+        return Vec::new();
     };
-    if let Some(material) = asset_id.strip_prefix("minecraft:") {
-        return Some(format!("entity/equipment/{layer}/{material}"));
-    }
-    // 模组的装备资产：sprite 名就是 `<命名空间>:<名字>`。
-    let (namespace, name) = asset_id.split_once(':')?;
     if namespace.is_empty() || name.is_empty() {
-        return None;
+        return Vec::new();
     }
-    Some(asset_id.to_owned())
+    let layer = armor_layer(asset_id, slot);
+    let mut out = Vec::new();
+    if namespace == "minecraft" {
+        // 原版：先试不带命名空间的（文档里的写法），再试带命名空间的。
+        out.push(format!("entity/equipment/{layer}/{name}"));
+        out.push(format!("minecraft:entity/equipment/{layer}/{name}"));
+        // 再退一步：有些实现把层并进文件名（`humanoid_leather`）。
+        out.push(format!("entity/equipment/{layer}_{name}"));
+        out.push(format!("minecraft:entity/equipment/{layer}_{name}"));
+    } else {
+        // 模组：带命名空间是文档里的写法（实测可行），不带也试一下。
+        out.push(format!("{namespace}:entity/equipment/{layer}/{name}"));
+        out.push(format!("entity/equipment/{layer}/{name}"));
+        out.push(format!("{namespace}:entity/equipment/{layer}_{name}"));
+    }
+    out
+}
+
+/// 盔甲贴图在实体图集里的 sprite 名（第一个候选）。
+///
+/// ⚠️ **只是候选**：真正画的时候要**逐个试**（见 [`armor_sprites`]），
+/// 画得出来的那个才算对。
+pub fn armor_sprite(asset_id: &str, slot: ArmorSlot) -> Option<String> {
+    armor_sprites(asset_id, slot).into_iter().next()
 }
 
 /// 这件物品是不是原版盔甲。
@@ -337,19 +386,56 @@ mod tests {
             armor_sprite("minecraft:leather", ArmorSlot::Head).as_deref(),
             Some("entity/equipment/humanoid/leather")
         );
-        // 模组盔甲：sprite 名就是它的资产 id
-        // （模组的 `assets/<mod>/equipment/<资产>.json` 里写着
-        //  `"texture": "<mod>:<资产>"`）。
+        // 模组盔甲：sprite 名带命名空间，路径按装备资产的文件布局拼
+        // （`assets/<mod>/textures/entity/equipment/<层>/<资产>.png`）。
         assert_eq!(
             armor_sprite("mythicupgrades:ametrine", ArmorSlot::Head).as_deref(),
-            Some("mythicupgrades:ametrine")
+            Some("mythicupgrades:entity/equipment/humanoid/ametrine")
         );
         assert_eq!(
             armor_sprite("mythicupgrades:ametrine", ArmorSlot::Legs).as_deref(),
-            Some("mythicupgrades:ametrine")
+            Some("mythicupgrades:entity/equipment/humanoid_leggings/ametrine")
         );
         // 没有命名空间的资产不画。
         assert_eq!(armor_sprite("nonsense", ArmorSlot::Head), None);
+    }
+
+    /// 鞘翅在 `wings` 层，不在 `humanoid` 层。
+    ///
+    /// 鞘翅穿在胸槽，但贴图是 `entity/equipment/wings/elytra`（原版如此）——
+    /// 按槽位推层会推错。
+    #[test]
+    fn the_elytra_lives_in_the_wings_layer() {        assert_eq!(armor_layer(ELYTRA_ASSET, ArmorSlot::Chest), "wings");
+        assert_eq!(
+            armor_sprite(ELYTRA_ASSET, ArmorSlot::Chest).as_deref(),
+            Some("entity/equipment/wings/elytra")
+        );
+        // 其他盔甲还是按槽位分层。
+        assert_eq!(armor_layer("minecraft:diamond", ArmorSlot::Chest), "humanoid");
+        assert_eq!(
+            armor_layer("minecraft:diamond", ArmorSlot::Legs),
+            "humanoid_leggings"
+        );
+    }
+
+    /// 候选贴图名：原版与模组都要能把正确的那个排在前面。
+    ///
+    /// 原版先试不带命名空间的（SDK 文档里的写法），再试带命名空间的；
+    /// 模组先试带命名空间的（实测可行）。
+    #[test]
+    fn the_sprite_candidates_cover_both_namespaces() {
+        let vanilla = armor_sprites("minecraft:leather", ArmorSlot::Chest);
+        assert_eq!(vanilla[0], "entity/equipment/humanoid/leather");
+        assert!(
+            vanilla
+                .iter()
+                .any(|sprite| sprite == "minecraft:entity/equipment/humanoid/leather"),
+            "候选里必须有不带命名空间与带命名空间两种写法：{vanilla:?}"
+        );
+        let modded = armor_sprites("mythicupgrades:ametrine", ArmorSlot::Head);
+        assert_eq!(modded[0], "mythicupgrades:entity/equipment/humanoid/ametrine");
+        // 没有命名空间的资产：没有候选 ⇒ 不画。
+        assert!(armor_sprites("nonsense", ArmorSlot::Head).is_empty());
     }
 
     /// 造一份 `ItemStack` 的 NBT（网络格式），带或不带染色组件。
@@ -448,16 +534,18 @@ mod tests {
     /// ```
     ///
     /// 而它的装备模型 `assets/mythicupgrades/equipment/ametrine.json` 里写着
-    /// `"texture": "mythicupgrades:ametrine"` ⇒ sprite 名就是资产 id 本身。
+    /// `"texture": "mythicupgrades:ametrine"` ⇒ 贴图文件在
+    /// `assets/mythicupgrades/textures/entity/equipment/humanoid/ametrine.png`
+    /// ⇒ sprite 名是 `mythicupgrades:entity/equipment/humanoid/ametrine`。
     ///
     /// ⇒ 模组盔甲**能画对形状**，用的是它自己的装备贴图（资源包改那张贴图就生效）。
     #[test]
     fn a_mods_armour_uses_its_own_equipment_asset() {
         let asset = "mythicupgrades:ametrine";
-        // 资产 id 是模组自己的命名空间 ⇒ sprite 就是它自己。
+        // 资产 id 是模组自己的命名空间 ⇒ sprite 带命名空间 + 装备贴图的路径。
         assert_eq!(
             armor_sprite(asset, ArmorSlot::Head).as_deref(),
-            Some("mythicupgrades:ametrine")
+            Some("mythicupgrades:entity/equipment/humanoid/ametrine")
         );
         // 一套盔甲的四个部件共用一个资产（所以不能从物品 id 推）。
         assert_ne!(

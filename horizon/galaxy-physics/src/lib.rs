@@ -28,13 +28,13 @@ pub mod physics;
 use std::sync::Arc;
 
 use mod_api::{
-    ClientHost, ClientPacketEvent, ClientResourcesReloadedEvent, ClientSetupEvent,
-    ClientTickPreEvent, EntityInteractEvent, EntityJoinLevelEvent, EntitySizeEvent, Flow, Hooks,
-    Host, HostSide, Identifier, InteractionKey, InteractionKeyMappingTriggeredEvent,
-    LevelTickPreEvent, LevelUnloadEvent, LivingDeathEvent, MouseButtonPostEvent,
-    MouseButtonPreEvent, PayloadId, RegisterCommandsEvent, RegisterEntityRenderersEvent,
-    RegistrationContext, Registrar, RenderLevelStageEvent, RenderLivingPreEvent,
-    RunModCommandEvent, ServerHost, ServerStoppedEvent,
+    ClientHost, ClientInformationUpdatedEvent, ClientPacketEvent, ClientResourcesReloadedEvent,
+    ClientSetupEvent, ClientTickPreEvent, EntityInteractEvent, EntityJoinLevelEvent,
+    EntitySizeEvent, Flow, Hooks, Host, HostSide, Identifier, InteractionKey,
+    InteractionKeyMappingTriggeredEvent, LevelTickPreEvent, LevelUnloadEvent, LivingDeathEvent,
+    MouseButtonPostEvent, MouseButtonPreEvent, PayloadId, RegisterCommandsEvent,
+    RegisterEntityRenderersEvent, RegistrationContext, Registrar, RenderLevelStageEvent,
+    RenderLivingPreEvent, RunModCommandEvent, ServerHost, ServerStoppedEvent,
 };
 
 use horizon::grab;
@@ -87,31 +87,21 @@ impl Hooks for Mod {
             .optional()
             .play_to_server(PayloadId(grab::CHANNEL.to_owned()), Arc::new(grab::Handler));
 
-        // ③ 锚点实体的属性集：把 `minecraft:scale` 钉到最小。
+        // ③ 锚点实体的碰撞箱：**保持村民大小**（正式版 0.1.0 的行为）。
         //
-        // 为什么必须声明：属性集是**每个实体类型一份**的，模组的实体类型要自己
-        // 声明（从模板继承也行，但覆盖一个属性就得声明它）。
-        // `set_attribute_base` 在"属性不在该类型的属性集里"时**失败**——而失败
-        // 时它只是返回 `false`，不报错。以前这里没检查返回值，于是
-        // `minecraft:scale` 压根没设上，客户端的锚点副本仍是村民大小的盒子
-        // （`entity_size` 钩子只对服务端自己的 mob 生效，管不到客户端副本）。
+        // 这里**曾经**用 `minecraft:scale = 0.0625` 把碰撞箱缩到"实际上是 0"
+        // （客户端的碰撞盒也一起缩，玩家就不会被尸体顶开/摆手）。
         //
-        // `minecraft:scale` 是**可同步**属性，服务端设了客户端也会收到，
-        // 而 `dimensions_for_pose` 的文档明说碰撞盒"minecraft:scale included"
-        // ⇒ 客户端的盒子跟着缩到 0.0625 倍（≈ 3.7 cm × 12 cm），实际上就是 0。
-        if let Err(error) = registrar.declare_entity_attributes(
-            "ragdoll",
-            "minecraft:villager",
-            vec![(
-                horizon::server::ANCHOR_SCALE_ATTRIBUTE.to_owned(),
-                horizon::server::ANCHOR_SCALE,
-            )],
-        ) {
-            eprintln!(
-                "[galaxy_physics] 锚点的 minecraft:scale 属性声明失败：{error:?}；\
-                 客户端会保留村民大小的碰撞箱。"
-            );
-        }
+        // ⚠️ 为什么撤回：引擎按碰撞盒做**视锥剔除**——盒子缩到 3.7 cm × 12 cm 之后，
+        // 布娃娃在**相当一部分视角下整个被剔除掉**，玩家看到的是"尸体凭空消失"
+        // （用户实测"绝大部分角度下无法看见布娃娃"）。
+        //
+        // ⇒ **看得见比撞得开重要**：碰撞箱先退回村民大小。
+        // "只改碰撞盒、不改剔除盒"这件事**申请上游 API**（见 `ISSUE_DRAFT.md`），
+        // 等接口有了再把盒子缩回去。
+        //
+        // 服务端的碰撞箱仍由 `entity_size` 钩子清零（见 `server::is_anchor`）；
+        // 客户端那份（村民大小）是已知未解决项，同样等上游接口。
     }
 
     /// 注册命令：`/galaxyproline ragdoll ...`。
@@ -295,6 +285,19 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
+    /// 玩家的"自定义皮肤"设置变了（皮肤层位、主手）。
+    ///
+    /// 设置是**客户端自己**的选项，但服务器要看得见：原版把它放进
+    /// `ServerboundClientInformationPacket` 报给服务器。尸体上要与活人一致，
+    /// 所以这里记下来（加入时也会报一次）。
+    fn client_information_updated(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut ClientInformationUpdatedEvent<'_>,
+    ) {
+        horizon::server::note_client_settings(event.player, event.new);
+    }
+
     /// 世界的 tick：推进这个世界的布娃娃并广播快照。
     fn level_tick_pre(&self, host: HostSide, event: &mut LevelTickPreEvent) {
         if let HostSide::Server(host) = host {
@@ -331,6 +334,9 @@ impl Hooks for Mod {
                 origin,
                 slim,
                 skin,
+                cape,
+                skin_parts,
+                main_hand_left,
                 equipment,
             }) => {
                 horizon::state::note_spawn(&id, slim);
@@ -342,6 +348,15 @@ impl Hooks for Mod {
                 if let Some(location) = skin {
                     horizon::state::note_skin(&id, &location);
                 }
+                // 披风：鞘翅的翅膀也要用它当贴图。
+                if let Some(location) = cape {
+                    horizon::state::note_cape(&id, &location);
+                }
+                // 玩家在设置里关掉的那些皮肤层（外套/袖子/裤子/帽子）与主手。
+                horizon::state::note_skin_parts(&id, skin_parts);
+                horizon::state::note_main_hand_left(&id, main_hand_left);
+                // 按皮肤层位备一份玩家模型（关掉的层不画）。
+                horizon::renderer::ensure_variant(slim, skin_parts);
                 horizon::state::note_equipment(&id, &equipment);
                 // 盔甲：在这里用 host 把 NBT 还原成**真正的物品**。
                 // 渲染线程拿不到 host，所以必须收包时解好。

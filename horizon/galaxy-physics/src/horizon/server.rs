@@ -126,16 +126,37 @@ const GRAB_ANGULAR_KEEP: f64 = 0.5;
 /// 视线命中的最大横向偏移（格）。
 const GRAB_PICK_RADIUS: f64 = 0.7;
 
+/// 死者的外观（渲染用）。
+///
+/// 除了皮肤本身，还有两样"自定义皮肤"里的东西：
+///
+/// * **披风**：档案里的 `CAPE`，一张独立贴图。画在尸体背后；
+///   而且**鞘翅的翅膀用它当贴图**（Horizon 的原版渲染就是这样）。
+/// * **皮肤层位**（`PlayerModelPart`）：玩家在设置里关掉的那些层
+///   （外套/袖子/裤子/帽子）与披风，尸体上也要一样。
+/// * **主手是左手还是右手**：决定东西拿在哪只手里。
+#[derive(Clone, Debug, Default)]
+pub struct Appearance {
+    /// 皮肤贴图在图集里的 sprite 名（皮肤的 URL）；拿不到就没有。
+    pub skin: Option<String>,
+    /// 披风贴图在图集里的 sprite 名；没有披风就没有。
+    pub cape: Option<String>,
+    /// 细手臂（Alex）皮肤？
+    pub slim: bool,
+    /// 皮肤层位（`PlayerModelPart` 的位）：披风/外套/左右袖子/左右裤子/帽子。
+    pub skin_parts: u8,
+    /// 主手是左手？
+    pub main_hand_left: bool,
+}
+
 /// 一具活着的布娃娃。
 struct Active {
     /// 物理侧的布娃娃。它的名字就是布娃娃 id（快照里也带着它）。
     ragdoll: Ragdoll,
     /// 布娃娃 id。
     id: String,
-    /// 细手臂（Alex）皮肤？
-    slim: bool,
-    /// 皮肤贴图在图集里的 sprite 名（皮肤的 URL）；拿不到就没有。
-    skin: Option<String>,
+    /// 死者的外观（皮肤、披风、皮肤层位、主手）。
+    appearance: Appearance,
     /// 死者身上的盔甲与手持物（渲染用）。
     equipment: Equipment,
     /// 锚点实体的 network id（0 = 没有锚点，客户端退回线框）。
@@ -283,13 +304,11 @@ pub fn living_death(host: &mut dyn ServerHost, event: &mod_api::LivingDeathEvent
     let Some(rotation) = entity.rotation(host) else {
         return;
     };
-    // 玩家的档案 → 皮肤（贴图 URL + 手臂粗细）。
+    // 玩家的档案 → 皮肤（贴图 URL + 手臂粗细）与披风。
     //
     // 皮肤 URL 要发给客户端：它是皮肤在 Horizon 共享图集里的 sprite 名，
     // 而客户端拿不到别人的档案（`EntityRef::uuid` 是服务端专用的）。
-    let skin = skin_of(host, event.entity);
-    let slim = skin.slim;
-    let skin_location = skin.location;
+    let appearance = appearance_of(host, event.entity);
 
     // 死者身上的盔甲与手持物：死亡这一刻读下来（下一刻游戏就把它们收走了）。
     let equipment = equipment_of(host, event.entity);
@@ -299,8 +318,7 @@ pub fn living_death(host: &mut dyn ServerHost, event: &mod_api::LivingDeathEvent
         level,
         Vec3::new(position[0], position[1], position[2]),
         rotation[0],
-        slim,
-        skin_location,
+        appearance,
         equipment,
     );
 }
@@ -368,6 +386,11 @@ fn equipment_asset_of(host: &mut dyn ServerHost, stack: &ItemStack) -> Option<St
     if let Some(asset) = equipment::armor_asset(&id) {
         return Some(asset);
     }
+    // 鞘翅：原版物品，但它不是 `<材质>_<部位>` 那种形状 ⇒ 推不出来。
+    // 它的装备资产是 `minecraft:elytra`（贴图在 `wings` 层）。
+    if id == "minecraft:elytra" {
+        return Some(equipment::ELYTRA_ASSET.to_owned());
+    }
     // 模组盔甲：读 `minecraft:equippable` 的 `asset_id`。
     let equippable = host.item_default_component(item, "minecraft:equippable")?;
     let Tag::Compound(fields) = equippable else {
@@ -393,10 +416,10 @@ fn spawn(
     level: LevelRef,
     position: Vec3,
     yaw: f32,
-    slim: bool,
-    skin: Option<String>,
+    appearance: Appearance,
     equipment: Equipment,
 ) -> Option<String> {
+    let slim = appearance.slim;
     let Some(definition) = topology::player(slim) else {
         return None;
     };
@@ -443,8 +466,7 @@ fn spawn(
         state.active.push(Active {
             ragdoll,
             id: id.clone(),
-            slim,
-            skin: skin.clone(),
+            appearance: appearance.clone(),
             equipment: equipment.clone(),
             anchor,
             anchor_pos: root,
@@ -458,7 +480,10 @@ fn spawn(
                 anchor,
                 origin: [root.x, root.y, root.z],
                 slim,
-                skin,
+                skin: appearance.skin.clone(),
+                cape: appearance.cape.clone(),
+                skin_parts: appearance.skin_parts,
+                main_hand_left: appearance.main_hand_left,
                 equipment,
             },
         );
@@ -550,50 +575,22 @@ fn summon_anchor(host: &mut dyn ServerHost, level: LevelRef, position: Vec3) -> 
         anchor.set_no_gravity(&mut *host, true);
         anchor.set_no_physics(&mut *host, true);
     }
-    // 碰撞箱：把 `minecraft:scale` 压到最小（见 [`ANCHOR_SCALE`]）。
+    // ⚠️ 碰撞箱**不动**（保持村民大小）。
     //
-    // ⚠️ `entity_size` 钩子只在**服务端**对自己的 mob 生效（SDK 文档："a
-    // client's copies of other entities … keep vanilla's size"），所以客户端本地
-    // 预测里锚点仍带着一个 0.6 × 1.95 的村民盒子 ⇒ 玩家对着尸体右键就会命中
-    // 它 ⇒ 原版一直摆手（用户实测）。`minecraft:scale` 是**可同步**属性，服务端
-    // 设了客户端也会收到 ⇒ 客户端的盒子跟着缩到 0.0625 倍（≈ 3.7 cm × 12 cm），
-    // 实际上就是"0"。
+    // 这里**曾经**把 `minecraft:scale` 压到 0.0625 来缩碰撞箱：客户端的碰撞盒也
+    // 跟着缩，玩家就不会被尸体顶开/摆手（原版一直摆手，用户实测）。
     //
-    // ⚠️ `set_attribute_base` 在"属性不在该实体类型的属性集里"时**失败**（只返回
-    // `false`，不报错）。所以这个属性必须在注册期用 `declare_entity_attributes`
-    // 声明（见 `lib.rs` 的 `register`）——以前没声明、返回值也没检查，于是 scale
-    // 压根没设上，客户端的盒子一直是村民大小（用户实测"无效"）。
-    {
-        let anchor = host.entity(entity);
-        let living = anchor.and_then(|anchor| host.living(anchor));
-        if let Some(living) = living {
-            if !living.set_attribute_base(&mut *host, ANCHOR_SCALE_ATTRIBUTE, ANCHOR_SCALE) {
-                // 设不上 ⇒ 客户端的碰撞箱还是村民大小。把这件事说清楚，
-                // 别让它悄悄退回到"玩家被尸体推开"的旧毛病。
-                eprintln!(
-                    "[galaxy_physics] 锚点的 {ANCHOR_SCALE_ATTRIBUTE} 设不上（属性不在属性集里？），\
-                     客户端仍会保留村民大小的碰撞箱。"
-                );
-            }
-        }
-    }
+    // 但 `minecraft:scale` 缩的是**同一个**尺寸：引擎按碰撞盒做**视锥剔除**
+    // ⇒ 盒子缩到 3.7 cm × 12 cm 之后，布娃娃在**相当一部分视角下整个被剔除**，
+    // 玩家看到的是"尸体凭空消失"（用户实测"绝大部分角度下无法看见布娃娃"）。
+    //
+    // ⇒ **看得见比撞得开重要**：碰撞箱退回村民大小，"只改碰撞盒不改剔除盒"
+    // 改成**申请上游 API**（见 `ISSUE_DRAFT.md`），接口有了再缩。
+    //
     // 登记 id：`entity_size` 钩子据此把锚点的碰撞箱清零（见 [`is_anchor`]）。
     note_anchor_id(entity);
     entity
 }
-
-/// 缩放锚点碰撞箱用的属性名。
-///
-/// `minecraft:scale` 是引擎注册表里唯一能改实体盒子尺寸的属性（没有
-/// `generic.width` / `generic.height`），而且它**可同步**：服务端设了，
-/// 客户端的实体副本也会跟着缩。
-pub const ANCHOR_SCALE_ATTRIBUTE: &str = "minecraft:scale";
-
-/// 锚点碰撞箱缩到多少。
-///
-/// 属性下限是 0.0625，就取下限：村民盒子 0.6 × 1.95 ⇒ 缩完是 0.0375 × 0.122，
-/// 实际上就是"0"。
-pub const ANCHOR_SCALE: f64 = 0.0625;
 
 /// 锚点实体的 NBT。
 ///
@@ -757,7 +754,7 @@ pub fn level_tick_pre(host: &mut dyn ServerHost, level: LevelRef) {
         for active in &state.active {
             updates.push(Message::Snapshot {
                 anchor: active.anchor,
-                slim: active.slim,
+                slim: active.appearance.slim,
                 snapshot: active.ragdoll.snapshot(&state.world, tick),
             });
         }
@@ -794,17 +791,8 @@ fn follow_anchor(host: &mut dyn ServerHost, active: &mut Active, root: Vec3) {
     };
     let _ = entity.teleport_to(&mut *host, [root.x, root.y, root.z], None);
     let _ = entity.set_velocity(&mut *host, [0.0, 0.0, 0.0]);
-    // 碰撞箱：**每 tick** 把 `minecraft:scale` 压回最小。
-    //
-    // 为什么每 tick 都设（而不是只在生成时设一次）：
-    // 客户端是**自己算**别人实体的碰撞盒的（`entity_size` 钩子文档："a client's
-    // copies of other entities … keep vanilla's size" ⇒ 钩子管不到客户端副本），
-    // 而它算的时候读 `minecraft:scale`（`dimensions_for_pose` 文档："minecraft:scale
-    // included"）。scale 是**同步属性**，所以客户端拿到的值必须是对的。
-    // 每 tick 重设一次，就不管客户端是何时创建/更新这个副本的了。
-    if let Some(living) = host.living(entity) {
-        let _ = living.set_attribute_base(&mut *host, ANCHOR_SCALE_ATTRIBUTE, ANCHOR_SCALE);
-    }
+    // 碰撞箱不动（保持村民大小）：缩盒子会让引擎把这个实体整体剔除掉，
+    // 布娃娃在很多角度下看不见。详见 [`summon_anchor`] 里的说明。
     active.anchor_pos = root;
 }
 
@@ -818,8 +806,11 @@ fn spawn_message(active: &Active) -> Message {
             active.anchor_pos.y,
             active.anchor_pos.z,
         ],
-        slim: active.slim,
-        skin: active.skin.clone(),
+        slim: active.appearance.slim,
+        skin: active.appearance.skin.clone(),
+        cape: active.appearance.cape.clone(),
+        skin_parts: active.appearance.skin_parts,
+        main_hand_left: active.appearance.main_hand_left,
         equipment: active.equipment.clone(),
     }
 }
@@ -1341,25 +1332,38 @@ pub fn spawn_for(host: &mut dyn ServerHost, entity: u32) -> Result<String, Spawn
     if list(level).len() >= MAX_RAGDOLLS_PER_LEVEL {
         return Err(SpawnError::Full);
     }
-    let skin = skin_of(host, entity);
+    let appearance = appearance_of(host, entity);
     let equipment = equipment_of(host, entity);
     spawn(
         host,
         level,
         Vec3::new(position[0], position[1], position[2]),
         rotation[0],
-        skin.slim,
-        skin.location,
+        appearance,
         equipment,
     )
     .ok_or(SpawnError::Full)
 }
 
-/// 玩家的皮肤（贴图 URL 与手臂粗细）。
+/// 死者的外观：皮肤、披风、皮肤层位与主手。
+fn appearance_of(host: &mut dyn ServerHost, entity: u32) -> Appearance {
+    let skin = skin_of(host, entity);
+    let settings = client_settings_of(host, entity);
+    Appearance {
+        skin: skin.location,
+        cape: skin.cape,
+        slim: skin.slim,
+        skin_parts: settings.skin_parts,
+        main_hand_left: settings.main_hand_left,
+    }
+}
+
+/// 玩家的皮肤（贴图 URL、披风与手臂粗细）。
 fn skin_of(host: &mut dyn ServerHost, entity: u32) -> super::playerskin::Skin {
     let Some(entity_ref) = host.entity(entity) else {
         return super::playerskin::Skin {
             location: None,
+            cape: None,
             slim: false,
         };
     };
@@ -1369,8 +1373,69 @@ fn skin_of(host: &mut dyn ServerHost, entity: u32) -> super::playerskin::Skin {
         .map(|profile| super::playerskin::skin_of(&profile))
         .unwrap_or_else(|| super::playerskin::Skin {
             location: None,
+            cape: None,
             slim: false,
         })
+}
+
+/// 皮肤层位的全部位（`PlayerModelPart`）：披风/外套/左右袖子/左右裤子/帽子。
+///
+/// 默认值就是"全开"——与原版 `ClientInformation.createDefault` 一致。
+pub const ALL_SKIN_PARTS: u8 = 0x7F;
+
+/// 玩家的"自定义皮肤"设置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientSettings {
+    /// 皮肤层位（`PlayerModelPart` 的位）。
+    pub skin_parts: u8,
+    /// 主手是左手？
+    pub main_hand_left: bool,
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        ClientSettings {
+            skin_parts: ALL_SKIN_PARTS,
+            main_hand_left: false,
+        }
+    }
+}
+
+/// 每个玩家的"自定义皮肤"设置（按 UUID 记）。
+///
+/// 设置是**客户端自己**的选项（玩家在设置里改），但服务器要看得见——
+/// 原版就是把它放进 `ServerboundClientInformationPacket` 报给服务器的
+/// （`ClientInformation.model_customisation` 与 `main_hand`）。
+/// 我们从 `client_information_updated` 钩子里收（加入时也会报一次）。
+static CLIENT_SETTINGS: LazyLock<Mutex<HashMap<u128, ClientSettings>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记下一个玩家的"自定义皮肤"设置。
+pub fn note_client_settings(player: u128, info: &mod_api::ClientInfo) {
+    if let Ok(mut map) = CLIENT_SETTINGS.lock() {
+        map.insert(
+            player,
+            ClientSettings {
+                skin_parts: info.model_customisation,
+                main_hand_left: matches!(info.main_hand, mod_api::MainHand::Left),
+            },
+        );
+    }
+}
+
+/// 这个玩家的"自定义皮肤"设置（没有记录就是默认：全开、主手在右）。
+fn client_settings_of(host: &mut dyn ServerHost, entity: u32) -> ClientSettings {
+    let Some(entity_ref) = host.entity(entity) else {
+        return ClientSettings::default();
+    };
+    let Some(uuid) = entity_ref.uuid(host) else {
+        return ClientSettings::default();
+    };
+    CLIENT_SETTINGS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&uuid).copied())
+        .unwrap_or_default()
 }
 
 /// 这个世界里的布娃娃 id（按生成顺序）。
@@ -1385,8 +1450,7 @@ pub fn list(level: LevelRef) -> Vec<String> {
 }
 
 /// 这个世界里每具布娃娃的根节点位置（世界坐标）。
-pub fn positions(level: LevelRef) -> Vec<(String, [f64; 3])> {
-    LEVELS.with(|levels| {
+pub fn positions(level: LevelRef) -> Vec<(String, [f64; 3])> {    LEVELS.with(|levels| {
         let levels = levels.borrow();
         let Some(state) = levels.get(&level) else {
             return Vec::new();

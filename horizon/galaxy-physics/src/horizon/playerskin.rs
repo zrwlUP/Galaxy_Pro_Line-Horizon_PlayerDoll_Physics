@@ -33,6 +33,14 @@ pub const FALLBACK_SKIN: &str = "entity/player/wide/sunny";
 pub struct Skin {
     /// 图集里的 sprite 名（`skins/<40位hex>`）；没有就为空。
     pub location: Option<String>,
+    /// **披风**在图集里的 sprite 名；没有披风就为空。
+    ///
+    /// 披风是档案 `textures` 属性里的另一项（`CAPE`），它是一张**独立的贴图**
+    /// （64×32），同样进共享图集 ⇒ sprite 名的算法与皮肤一样（按 URL 哈希）。
+    ///
+    /// ⚠️ 它有两个用处：① 画在尸体背后的披风；② **鞘翅的翅膀用它当贴图**
+    /// （Horizon 的原版渲染就是这样：玩家有披风时，鞘翅用披风的贴图）。
+    pub cape: Option<String>,
     /// 细手臂（Alex）皮肤？
     pub slim: bool,
 }
@@ -58,12 +66,13 @@ pub fn skin_location(url: &str) -> Option<String> {
     Some(format!("skins/{}", sha1::hex(&digest)))
 }
 
-/// 从游戏档案里解出皮肤。
+/// 从游戏档案里解出皮肤与披风。
 ///
 /// 档案的 `textures` 属性是 base64 编码的 JSON：
 ///
 /// ```json
-/// {"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/…"}}}
+/// {"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/…"},
+///              "CAPE":{"url":"http://textures.minecraft.net/texture/…"}}}
 /// ```
 ///
 /// 解不出来就回退到默认皮肤（`location` 为空）。
@@ -80,6 +89,7 @@ pub fn skin_of(profile: &mod_api::GameProfile) -> Skin {
     let Some(textures) = textures else {
         return Skin {
             location: None,
+            cape: None,
             slim: false,
         };
     };
@@ -91,6 +101,14 @@ pub fn skin_of(profile: &mod_api::GameProfile) -> Skin {
         .and_then(JsonValue::as_str)
         .and_then(skin_location);
 
+    // 披风：`CAPE` 与 `SKIN` 平级，是**另一张**贴图。
+    let cape = textures
+        .get("textures")
+        .and_then(|t| t.get("CAPE"))
+        .and_then(|cape| cape.get("url"))
+        .and_then(JsonValue::as_str)
+        .and_then(skin_location);
+
     // 细手臂的标记在 `metadata.model = "slim"`。
     let slim = textures
         .get("metadata")
@@ -99,7 +117,11 @@ pub fn skin_of(profile: &mod_api::GameProfile) -> Skin {
         .map(|model| model.eq_ignore_ascii_case("slim"))
         .unwrap_or(false);
 
-    Skin { location: skin, slim }
+    Skin {
+        location: skin,
+        cape,
+        slim,
+    }
 }
 
 #[cfg(test)]
@@ -144,9 +166,34 @@ mod tests {
         );
     }
 
+    /// 披风是档案里与 `SKIN` **平级**的一项（`CAPE`），它有自己的贴图。
+    ///
+    /// 鞘翅的翅膀要用它当贴图，所以必须单独解出来。
     #[test]
-    fn reads_the_slim_marker() {
-        let json = r#"{"textures":{"SKIN":{"url":"u"}},"metadata":{"model":"slim"}}"#;
+    fn finds_the_cape_url() {
+        let json = r#"{"textures":{"SKIN":{"url":"http://x/skin"},"CAPE":{"url":"http://x/cape"}}}"#;
+        let encoded = encode_base64(json.as_bytes());
+        let profile = profile_with_textures(&encoded);
+        let skin = skin_of(&profile);
+        assert_eq!(
+            skin.cape,
+            skin_location("http://x/cape"),
+            "披风的 sprite 名按同一套规则算"
+        );
+        assert_ne!(skin.cape, skin.location, "披风与皮肤是两张贴图");
+    }
+
+    /// 没有 `CAPE` 项就是没有披风。
+    #[test]
+    fn no_cape_without_the_entry() {
+        let json = r#"{"textures":{"SKIN":{"url":"http://x/skin"}}}"#;
+        let encoded = encode_base64(json.as_bytes());
+        let profile = profile_with_textures(&encoded);
+        assert_eq!(skin_of(&profile).cape, None);
+    }
+
+    #[test]
+    fn reads_the_slim_marker() {        let json = r#"{"textures":{"SKIN":{"url":"u"}},"metadata":{"model":"slim"}}"#;
         let encoded = encode_base64(json.as_bytes());
         let profile = profile_with_textures(&encoded);
         assert!(skin_of(&profile).slim);

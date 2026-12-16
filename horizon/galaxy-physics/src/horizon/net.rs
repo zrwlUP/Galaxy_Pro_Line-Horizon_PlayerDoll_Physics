@@ -73,6 +73,14 @@ pub enum Message {
         origin: [f64; 3],
         slim: bool,
         skin: Option<String>,
+        /// 披风贴图在图集里的 sprite 名；没有披风就没有。
+        ///
+        /// 鞘翅的翅膀也要用它当贴图（Horizon 的原版渲染就是这样）。
+        cape: Option<String>,
+        /// 皮肤层位（`PlayerModelPart`）：玩家在设置里关掉的那些层。
+        skin_parts: u8,
+        /// 主手是左手？
+        main_hand_left: bool,
         /// 死者身上的盔甲与手持物。
         equipment: Equipment,
     },
@@ -99,6 +107,9 @@ pub fn encode(message: &Message) -> Vec<u8> {
             origin,
             slim,
             skin,
+            cape,
+            skin_parts,
+            main_hand_left,
             equipment,
         } => {
             out.push(KIND_SPAWN);
@@ -115,6 +126,17 @@ pub fn encode(message: &Message) -> Vec<u8> {
                 }
                 None => out.push(0),
             }
+            // 披风：同上（没有就是 0）。
+            match cape {
+                Some(url) => {
+                    out.push(1);
+                    write_string(&mut out, url);
+                }
+                None => out.push(0),
+            }
+            // 皮肤层位与主手：一个字节 + 一个标志位。
+            out.push(*skin_parts);
+            out.push(u8::from(*main_hand_left));
             for item in [
                 &equipment.head,
                 &equipment.chest,
@@ -197,6 +219,20 @@ pub fn decode(bytes: &[u8]) -> Option<Message> {
                 let (url, next) = read_string(&rest[1..])?;
                 (Some(url), next)
             };
+            // 披风：同上。
+            let (cape, rest) = if *rest.first()? == 0 {
+                (None, &rest[1..])
+            } else {
+                let (url, next) = read_string(&rest[1..])?;
+                (Some(url), next)
+            };
+            // 皮肤层位 + 主手：两个字节。
+            if rest.len() < 2 {
+                return None;
+            }
+            let skin_parts = rest[0];
+            let main_hand_left = rest[1] != 0;
+            let rest = &rest[2..];
             let mut rest = rest;
             let mut items = Vec::with_capacity(6);
             for _ in 0..6 {
@@ -246,6 +282,9 @@ pub fn decode(bytes: &[u8]) -> Option<Message> {
                 origin,
                 slim,
                 skin,
+                cape,
+                skin_parts,
+                main_hand_left,
                 equipment: Equipment {
                     head: items.next().flatten(),
                     chest: items.next().flatten(),
@@ -353,6 +392,9 @@ mod tests {
             origin: [1.5, -60.25, 3.75],
             slim: true,
             skin: Some("http://textures.minecraft.net/texture/abc".to_owned()),
+            cape: Some("skins/deadbeef".to_owned()),
+            skin_parts: 0x3F,
+            main_hand_left: true,
             equipment: Equipment::empty(),
         };
         assert_eq!(decode(&encode(&message)), Some(message));
@@ -366,6 +408,9 @@ mod tests {
             origin: [-8.0, -59.875, -8.0],
             slim: false,
             skin: None,
+            cape: None,
+            skin_parts: 0x7F,
+            main_hand_left: false,
             equipment: Equipment::empty(),
         };
         assert_eq!(decode(&encode(&message)), Some(message));
@@ -380,6 +425,9 @@ mod tests {
             origin: [0.0, 0.0, 0.0],
             slim: false,
             skin: None,
+            cape: None,
+            skin_parts: 0x7F,
+            main_hand_left: false,
             equipment: Equipment {
                 head: Some(Item::new("minecraft:diamond_helmet".to_owned(), 1)),
                 chest: Some(Item::new("minecraft:iron_chestplate".to_owned(), 1)),
@@ -402,6 +450,9 @@ mod tests {
             origin: [0.0, 0.0, 0.0],
             slim: false,
             skin: None,
+            cape: None,
+            skin_parts: 0x7F,
+            main_hand_left: false,
             equipment: Equipment {
                 head: Some(Item::with_nbt(
                     "minecraft:leather_helmet".to_owned(),

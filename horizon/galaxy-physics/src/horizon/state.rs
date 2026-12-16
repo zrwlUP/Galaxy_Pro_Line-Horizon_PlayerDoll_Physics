@@ -85,6 +85,18 @@ static SLIM: LazyLock<Mutex<HashMap<String, bool>>> =
 static SKINS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// 布娃娃 id → 披风贴图在图集里的 sprite 名。
+static CAPES: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 布娃娃 id → 皮肤层位（`PlayerModelPart` 的位）。
+static SKIN_PARTS: LazyLock<Mutex<HashMap<String, u8>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 布娃娃 id → 主手是不是左手。
+static MAIN_HAND_LEFT: LazyLock<Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 布娃娃 id → 死者身上的盔甲与手持物。
 static EQUIPMENT: LazyLock<Mutex<HashMap<String, Equipment>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -218,6 +230,50 @@ pub fn note_skin(id: &str, location: &str) {
 /// 这具布娃娃的皮肤贴图（共享图集里的 sprite 名）。
 pub fn skin_of(id: &str) -> Option<String> {
     SKINS.lock().ok().and_then(|map| map.get(id).cloned())
+}
+
+/// 服务端说"这具布娃娃有披风"：记下披风贴图（共享图集里的 sprite 名）。
+pub fn note_cape(id: &str, location: &str) {
+    if let Ok(mut map) = CAPES.lock() {
+        map.insert(id.to_owned(), location.to_owned());
+    }
+}
+
+/// 这具布娃娃的披风贴图。
+pub fn cape_of(id: &str) -> Option<String> {
+    CAPES.lock().ok().and_then(|map| map.get(id).cloned())
+}
+
+/// 服务端说"这具布娃娃的皮肤层位是这样"：记下来。
+pub fn note_skin_parts(id: &str, parts: u8) {
+    if let Ok(mut map) = SKIN_PARTS.lock() {
+        map.insert(id.to_owned(), parts);
+    }
+}
+
+/// 这具布娃娃的皮肤层位（默认全开）。
+pub fn skin_parts_of(id: &str) -> u8 {
+    SKIN_PARTS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).copied())
+        .unwrap_or(super::server::ALL_SKIN_PARTS)
+}
+
+/// 服务端说"这具布娃娃的主手是左手"。
+pub fn note_main_hand_left(id: &str, left: bool) {
+    if let Ok(mut map) = MAIN_HAND_LEFT.lock() {
+        map.insert(id.to_owned(), left);
+    }
+}
+
+/// 这具布娃娃的主手是不是左手。
+pub fn main_hand_left_of(id: &str) -> bool {
+    MAIN_HAND_LEFT
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).copied())
+        .unwrap_or(false)
 }
 
 /// 这具布娃娃是不是细手臂。
@@ -478,6 +534,14 @@ pub struct EntityFrame {
     ///
     /// 没有皮肤**不是不画的理由**：渲染器会退回原版默认皮肤。
     pub skin: Option<String>,
+    /// 披风贴图在图集里的 sprite 名；没有披风就是 `None`。
+    ///
+    /// 它有**两个**用处：画在尸体背后的披风；**鞘翅的翅膀用它当贴图**。
+    pub cape: Option<String>,
+    /// 皮肤层位（`PlayerModelPart` 的位）：玩家在设置里关掉的那些层。
+    pub skin_parts: u8,
+    /// 主手是不是左手？
+    pub main_hand_left: bool,
     /// 死者身上的盔甲与手持物。
     pub equipment: Equipment,
     /// 细手臂？
@@ -558,6 +622,9 @@ pub fn sample_entity(entity: u32, alpha: f64) -> Option<EntityFrame> {
     Some(EntityFrame {
         id: ragdoll.clone(),
         skin,
+        cape: cape_of(&ragdoll),
+        skin_parts: skin_parts_of(&ragdoll),
+        main_hand_left: main_hand_left_of(&ragdoll),
         equipment: equipment_of(&ragdoll),
         slim: entry.slim,
         bodies,
@@ -597,6 +664,15 @@ pub fn remove(id: &str) {
     if let Ok(mut map) = SKINS.lock() {
         map.remove(id);
     }
+    if let Ok(mut map) = CAPES.lock() {
+        map.remove(id);
+    }
+    if let Ok(mut map) = SKIN_PARTS.lock() {
+        map.remove(id);
+    }
+    if let Ok(mut map) = MAIN_HAND_LEFT.lock() {
+        map.remove(id);
+    }
     if let Ok(mut map) = EQUIPMENT.lock() {
         map.remove(id);
     }
@@ -633,6 +709,15 @@ pub fn clear() {
         map.clear();
     }
     if let Ok(mut map) = SKINS.lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = CAPES.lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = SKIN_PARTS.lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = MAIN_HAND_LEFT.lock() {
         map.clear();
     }
     if let Ok(mut map) = EQUIPMENT.lock() {
