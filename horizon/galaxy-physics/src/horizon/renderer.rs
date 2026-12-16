@@ -384,10 +384,47 @@ fn draw_cape(
         return;
     };
     for sprite in cape_sprites(cape) {
-        if draw_segment_painted(draw, segment, body, origin, part, &sprite, TINT_WHITE, false) {
+        if draw_cape_plane(draw, segment, body, origin, part, &sprite) {
             return;
         }
     }
+}
+
+/// 画披风那块薄板。
+///
+/// ⚠️ **必须把它推到背后**：原版 `CapeLayer` 在画之前先
+/// `translate(0, 0, 0.125)`——玩家模型里那块薄板本来是**贴在躯干正中间**的，
+/// 不推出去就埋在身体里看不见（用户实测"披风开着但看不到"）。
+///
+/// 这里是**模型空间**（+Y 向下、前方 −Z），模型空间的 +Z 就是背后 ✓。
+fn draw_cape_plane(
+    draw: &mut dyn BlockEntityDrawContext,
+    segment: &Segment,
+    body: &crate::physics::state::BodyTransform,
+    origin: [f64; 3],
+    part: &ModelPart,
+    sprite: &str,
+) -> bool {
+    draw.push();
+    let offset = [
+        (body.position.x - origin[0]) as f32,
+        (body.position.y - origin[1]) as f32,
+        (body.position.z - origin[2]) as f32,
+    ];
+    draw.translate(offset);
+    apply_orientation(draw, body.orientation);
+    draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
+    draw.scale([-1.0, -1.0, 1.0]);
+    draw.translate([
+        -(segment.center[0] as f32),
+        -(segment.center[1] as f32),
+        -(segment.center[2] as f32),
+    ]);
+    // 推到背后（原版 `CapeLayer` 的 `translate(0, 0, 0.125)`）。
+    draw.translate([0.0, 0.0, 0.125]);
+    let ok = draw.model_part(part, sprite, TINT_WHITE);
+    draw.pop();
+    ok
 }
 
 /// 画一段：把「胶囊中心 + 四元数」变成模型方块要用的位姿。
